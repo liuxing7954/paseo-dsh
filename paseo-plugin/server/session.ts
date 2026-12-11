@@ -43,11 +43,21 @@ import { TimelineBuilder } from "./timeline";
 
 /** Modes Paseo offers in the composer. `plan` drives DSH's plan-mode service. */
 export const MODES: ProviderMode[] = [
-  { id: "build", label: "Build", description: "Investigate and implement changes directly." },
+  {
+    id: "build",
+    label: "Build",
+    description: "Investigate and implement changes directly.",
+    icon: "Shield",
+    colorTier: "moderate",
+    permissionTier: "moderate",
+  },
   {
     id: "plan",
     label: "Plan",
     description: "Investigate, then submit a plan for approval before implementing.",
+    icon: "ShieldEllipsis",
+    colorTier: "planning",
+    permissionTier: "planning",
   },
 ];
 
