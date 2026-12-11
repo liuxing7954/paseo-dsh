@@ -360,6 +360,7 @@ patch 是本插件自己的发布计数；完整提交记录见
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 0.2.27 | 2026-12-11 | **声明模式权限等级**：为 `build`（`moderate` / `Shield`）与 `plan`（`planning` / `ShieldEllipsis`）补齐 `permissionTier` 与 `colorTier` 元数据，修复 Paseo ≥ 0.20.1 中 DSH `build` 通过 MCP 创建受控子 agent 被拒的问题；开发 SDK 升至 0.20.1。感谢 @fidelix 在 #32 / #33 的报告与修复。**目录缓存更耐并发修改**：`loadCatalog()` 按完整配置输入键控；遇到外部工具并发改写配置时自动重读一次，仍变化则不缓存返回而非整次失败；桥接层等待默认路由物化后再返回模型列表。**快捷入口与插件归属**：DSH Plugins 页与命令中心新增跳转到显示设置的入口；`stream-stats` 行使用实际注册的插件 ID 标记。 |
 | 0.2.26 | 2026-11-17 | **空闲回收前先问 DSH**：声明 `session.can_stop_runtime`，Paseo 一小时后回收会话前会先问 DSH；后台 shell、运行中的子代理、schedule 定时提醒还在跑时回答“不能停”，Paseo 保留运行时；桥查询 DSH 自己的 `workspace/session-activity`，查不到就失败而不是误报“可以停”。感谢 @eerraa 在 #23 的复现与修复。**问题回答不再丢结构**：Paseo 的问题卡只返回一个逗号拼接字符串，插件现在按题目自己的选项标签做最长匹配，选项标签放进 `selected`、手输文本放进 `custom`；含逗号的选项不再被拆开，模型收到的答案与用户实际选择一致。感谢 @eerraa 在 #25 的复现与修复。 |
 | 0.2.25 | 2026-11-17 | **行间距合并**：工具行和正在输出的思考行原来各有一个间距配置，现在合并成一个「行之间的额外间距」，默认 -8（宿主固定 16px 之上保留约 8px），流式思考行不再比完成行多出一截空白；旧设置自动迁移。**插件界面语言**：设置页新增「界面语言」，默认跟随 Paseo，可强制 English / 简体中文，切换立即生效。**修复**：iOS 数字键盘现在能为该间距输入负值。 |
 | 0.2.24 | 2026-11-17 | **原生端启动不再被模块加载拖垮**：客户端不再 `import * as react-native`（以及 `@getpaseo/plugin/client` 的 namespace 导入）。Paseo 为 Hermes 把插件 interop 副本变成 eager，namespace 导入会在 bundle 顶层读取模块的全部导出；iOS release 包缺少其中部分模块，Metro 把加载错误当 fatal 上报，绕过插件的所有 try/catch，app 在插件加载约 1 秒后退出。改成具名导入后，bundle 只读取实际用到的导出。感谢 @eerraa 在 #21 的定位与设备 A/B。 |
