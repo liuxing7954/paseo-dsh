@@ -106,21 +106,6 @@ function profileName(): string {
  */
 const catalogCache = new Map<string, { at: number; inputs: string; value: DisplayCatalog }>();
 
-/** A catalog read whose inputs changed while it ran; the same read can be retried. */
-class CatalogInputsChangedError extends Error {
-  readonly code = "catalog_inputs_changed";
-
-  constructor() {
-    super("DSH configuration changed while the model list was read; try again / 读取模型列表时 DSH 配置发生了变化，请重试");
-  }
-}
-
-function providerError(error: unknown): { message: string; code?: string } {
-  return error instanceof CatalogInputsChangedError
-    ? { message: error.message, code: error.code }
-    : { message: messageOf(error) };
-}
-
 function byName(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -183,17 +168,10 @@ interface DisplayCatalog {
 }
 
 /**
- * Read the runtime catalog: from the cache while its inputs are unchanged,
- * otherwise through a short-lived process. Aborting `signal` stops that process
- * and rejects with the signal's reason at once.
+ * Run one short-lived catalog probe. Aborting `signal` stops that process and
+ * rejects with the signal's reason at once.
  */
-async function loadCatalog(cwd: string, signal: AbortSignal): Promise<DisplayCatalog> {
-  const inputs = await catalogInputs(cwd);
-  const cached = catalogCache.get(cwd);
-  if (cached !== undefined && cached.inputs === inputs && Date.now() - cached.at < CATALOG_TTL_MS) {
-    return cached.value;
-  }
-  signal.throwIfAborted();
+async function probeCatalog(cwd: string, signal: AbortSignal): Promise<DisplayCatalog> {
   const probe = new DshProcess({
     cwd,
     sessionId: "catalog-probe",
@@ -220,15 +198,43 @@ async function loadCatalog(cwd: string, signal: AbortSignal): Promise<DisplayCat
   signal.addEventListener("abort", stop, { once: true });
   try {
     const raw: DshCatalog = await Promise.race([probe.start().then(() => probe.catalog()), stopped]);
-    const value = toDisplayCatalog(raw);
-    // A file saved while DSH was reading may or may not be in this result, so it
-    // is cached under neither version of the inputs.
-    if ((await catalogInputs(cwd)) !== inputs) throw new CatalogInputsChangedError();
-    catalogCache.set(cwd, { at: Date.now(), inputs, value });
-    return value;
+    return toDisplayCatalog(raw);
   } finally {
     signal.removeEventListener("abort", stop);
     probe.kill();
+  }
+}
+
+/**
+ * Read the runtime catalog: from the cache while its inputs are unchanged,
+ * otherwise through a short-lived process.
+ *
+ * The probe is not the only writer of the profile. A running DSH session and,
+ * on this machine, `magpie` rewrite `cordis.patch.yml` on a timer to keep their
+ * own route current, so the inputs can move while DSH reads them. Treating that
+ * as a failed read surfaced "configuration changed while the model list was
+ * read; try again" on every single refresh, because the writer never stopped.
+ * Reread once from the new state instead, and if the inputs are still moving,
+ * answer with what DSH composed without caching it: the next read revalidates by
+ * hash, so an answer that may predate a write is served at most once.
+ */
+async function loadCatalog(cwd: string, signal: AbortSignal): Promise<DisplayCatalog> {
+  for (let attempt = 0; ; attempt += 1) {
+    const inputs = await catalogInputs(cwd);
+    const cached = catalogCache.get(cwd);
+    if (cached !== undefined && cached.inputs === inputs && Date.now() - cached.at < CATALOG_TTL_MS) {
+      return cached.value;
+    }
+    signal.throwIfAborted();
+    const value = await probeCatalog(cwd, signal);
+    // A file saved while DSH was reading may or may not be in this result, so it
+    // is cached under neither version of the inputs; the reread below starts
+    // from whichever version is on disk now.
+    if ((await catalogInputs(cwd)) === inputs) {
+      catalogCache.set(cwd, { at: Date.now(), inputs, value });
+      return value;
+    }
+    if (attempt === 1) return value;
   }
 }
 
@@ -347,7 +353,7 @@ class DshConnection implements ProviderConnection {
       await this.#dispatch(input);
     } catch (error) {
       if ("requestId" in input && typeof input.requestId === "string") {
-        this.#emit({ type: "request.failed", requestId: input.requestId, error: providerError(error) });
+        this.#emit({ type: "request.failed", requestId: input.requestId, error: { message: messageOf(error) } });
       } else if ("sessionId" in input && typeof input.sessionId === "string") {
         this.#emit({ type: "session.runtime_failed", sessionId: input.sessionId, error: { message: messageOf(error) } });
       }
@@ -447,7 +453,7 @@ class DshConnection implements ProviderConnection {
       this.#emit({
         type: "request.failed",
         requestId,
-        error: providerError(error),
+        error: { message: messageOf(error) },
       });
     }
   }

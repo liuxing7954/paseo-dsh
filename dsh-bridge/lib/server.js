@@ -1105,10 +1105,33 @@ export class PaseoHarnessServer {
       return { providers, models };
     };
 
+    // DSH materializes an adapter's model catalog asynchronously after a route
+    // resolves. The Paseo catalog probe deliberately skips `initialize`, so the
+    // warm-up above is the only resolve that happens; a provider that seeds its
+    // models locally (a plugin-owned catalog) answers at once while the rest are
+    // still loading. "Some models exist" is therefore not "the catalog is
+    // ready": returning at that point reports the one fast provider and hides
+    // every other route.
+    //
+    // Wait for the profile's own default route to show up — that is the single
+    // resolve this probe performed, so it is the honest readiness signal — then
+    // give the remaining adapters a short settling window. A profile with no
+    // configured default keeps the old "wait for any model" behaviour, and the
+    // deadline bounds a route that can never resolve.
+    const warmRoute = warm === undefined ? undefined : `${warm.provider}/${warm.model}`;
+    const deadline = Date.now() + 8000;
     let { providers, models } = await collect();
-    const deadline = Date.now() + 3000;
-    while (models.length === 0 && Date.now() < deadline) {
+    while (Date.now() < deadline) {
+      const ready = models.length > 0
+        && (warmRoute === undefined || models.some((model) => `${model.provider}/${model.id}` === warmRoute));
+      if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
+      ({ providers, models } = await collect());
+    }
+    // One adapter answering is not every adapter answering: a second catalog can
+    // land a moment later, which is exactly what a fast plugin catalog masked.
+    if (models.length > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
       ({ providers, models } = await collect());
     }
 

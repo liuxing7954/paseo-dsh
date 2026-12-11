@@ -27,6 +27,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  const answer=result=>send({jsonrpc:'2.0',id:r.id,result});
  if(r.method==='paseo/catalog'){
   const [label,efforts]=fs.readFileSync(path.join(process.env.DSH_HOME,'profiles',profile,'cordis.patch.yml'),'utf8').trim().split('|');
+  fs.writeFileSync(path.join(process.cwd(),'read'),label);
   const delay=fs.existsSync('delay')?Number(fs.readFileSync('delay','utf8')):0;
   const model={provider:'fixture',id:'model',name:label+' @ '+path.basename(process.cwd()),reasoning:{defaultEffort:'low',efforts:efforts.split(',').map(id=>({id,name:id}))}};
   return setTimeout(()=>answer({providers:[{id:'fixture',name:'Fixture'}],models:[model],defaultProvider:'fixture',defaultModel:'model'}),delay);
@@ -171,20 +172,53 @@ test('profile and credential edits invalidate the cache', async (t) => {
   await readCatalog(c, 'c4', cwd);
   assert.equal(f.probes().length, 3);
 
-  // An edit saved while DSH reads may or may not be in its answer: the read
-  // fails as retryable and caches nothing, and the retry sees the edit.
+  // An edit saved while DSH reads may or may not be in its answer. The read
+  // re-probes once from the new state instead of failing, and the answer is
+  // cached under the inputs that produced it.
   fs.writeFileSync(path.join(cwd, 'delay'), '300');
   fs.writeFileSync(f.patch, 'Delta|low');
-  const racing = c.connection.send({ type: 'catalog', requestId: 'c5', cwd });
-  await waitFor(() => f.probes().length === 4, 5000, 'the probe to receive paseo/catalog');
+  const racing = readCatalog(c, 'c5', cwd);
+  await waitFor(
+    () => fs.existsSync(path.join(cwd, 'read')) && fs.readFileSync(path.join(cwd, 'read'), 'utf8') === 'Delta',
+    5000,
+    'the probe to read the patch',
+  );
   fs.writeFileSync(f.patch, 'Gamma|low');
-  await racing;
-  const failed = c.events.find((e) => e.requestId === 'c5');
-  assert.equal(failed.type, 'request.failed');
-  assert.equal(failed.error.code, 'catalog_inputs_changed');
+  assert.equal((await racing).models[0].label, 'Gamma @ ws');
+  assert.equal(f.probes().length, 5);
+
+  // The retry cached its answer, so this read starts nothing.
   fs.rmSync(path.join(cwd, 'delay'));
   assert.equal((await readCatalog(c, 'c6', cwd)).models[0].label, 'Gamma @ ws');
   assert.equal(f.probes().length, 5);
+});
+
+test('a configuration rewritten during every read still answers, uncached', async (t) => {
+  const f = fixture(t);
+  const cwd = f.workspace('ws');
+  fs.writeFileSync(path.join(cwd, 'delay'), '250');
+  const c = await f.connect();
+  // Rewrite the patch throughout both the read and its retry, the way an
+  // external route keeper refreshes the profile on a timer.
+  let tick = 0;
+  const churn = setInterval(() => fs.writeFileSync(f.patch, `Churn${++tick}|low`), 60);
+  let catalog;
+  try {
+    catalog = await readCatalog(c, 'c1', cwd);
+  } finally {
+    clearInterval(churn);
+  }
+  assert.match(catalog.models[0].label, /^Churn\d+ @ ws$/);
+  // Read plus exactly one retry; a third change would have failed the old code.
+  assert.equal(f.probes().length, 2);
+
+  // Nothing was cached under a moving target: the next read probes again...
+  const settled = await readCatalog(c, 'c2', cwd);
+  assert.equal(settled.models[0].label, `Churn${tick} @ ws`);
+  assert.equal(f.probes().length, 3);
+  // ...and having seen stable inputs, that answer is cached.
+  await readCatalog(c, 'c3', cwd);
+  assert.equal(f.probes().length, 3);
 });
 
 test('close() stops an in-flight discovery without publishing a catalog', async (t) => {

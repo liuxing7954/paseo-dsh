@@ -406,6 +406,25 @@ peer/dev 依赖。这样 `requirements.paseo: ">=0.9.2"` 才名副其实。
 > **教训**：**验证脚本也是代码，改 RPC 形状时必须一起跑**。一个"写完就没再执行"的检查不提供
 > 任何保证，它只是把"没验证"伪装成"有验证"。
 
+### 28. 模型列表永远读不出来：配置哈希被外部写者打败
+
+**症状**：升级 DSH 后，Paseo 里这个 provider 的模型列表只剩一行
+`DSH configuration changed while the model list was read; try again / 读取模型列表时 DSH 配置发生了变化，请重试`，
+点重试还是同一句。`~/.paseo/daemon.log` 每 30 分钟一条 `Background provider refresh failed; keeping the last catalogue`。
+
+**根因**：`loadCatalog()` 在探针启动前和读完后各算一次配置哈希，只要两次不同就整次读取失败。
+这台机器上 `~/.dsh/profiles/paseo/cordis.patch.yml` 不只属于用户：本机装的路由工具 magpie 把它当自己的
+路由表，在有 DSH 会话运行时每 30 秒重写一遍（`~/Library/Logs/magpie/app.log` 里成排的
+`wrote dsh's route again in ...`），而且它的 YAML 序列化把 flow 序列改写成 block 序列。探针跑十几秒，
+必然跨过一次重写，于是每次刷新都被判成"用户在读的时候改了配置"——不是偶发竞态，是 100% 失败。
+哈希检查本身没错（`c29c55b` 想保证不缓存一份拼错状态的目录），错在把"输入动了"当成"读取失败"。
+
+**修法**：哈希变化只决定**能不能缓存**，不决定成功与否。变了就用新状态重读一次；还变就返回这次
+DSH 组合出来的目录、只是不写缓存，下一次读再按哈希重新验证。旧的 `catalog_inputs_changed` 错误码随之删掉。
+
+> **教训**：输入哈希适合当缓存键，不适合当成功条件。把"这份结果可能不是最新的"升级成"整个功能不可用"，
+> 在有任何外部写者的机器上就是永久故障；而且要重试的是读，不是让用户点重试。
+
 ---
 
 ## 已知限制（未修，有意为之）
