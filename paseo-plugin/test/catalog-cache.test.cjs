@@ -104,6 +104,28 @@ async function waitFor(predicate, ms, what) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
+test('catalog and session config publish explicit permission tiers for Build and Plan', async (t) => {
+  const f = fixture(t);
+  const cwd = f.workspace('ws');
+  const c = await f.connect();
+  const catalog = await readCatalog(c, 'catalog', cwd);
+  await c.connection.send({ type: 'session.open', requestId: 'open', sessionId: 'root', history: 'skip',
+    config: { cwd, env: {}, persist: true, settings: {} } });
+  const sessionConfig = c.events.find((e) => e.type === 'session.config' && e.sessionId === 'root');
+  assert(sessionConfig);
+
+  for (const modes of [catalog.modes, sessionConfig.config.modes]) {
+    assert.deepEqual(
+      modes.map(({ id, permissionTier, colorTier, icon, isUnattended }) =>
+        [id, permissionTier, colorTier, icon, isUnattended === true]),
+      [
+        ['build', 'moderate', 'moderate', 'Shield', false],
+        ['plan', 'planning', 'planning', 'ShieldEllipsis', false],
+      ],
+    );
+  }
+});
+
 test('discovery stops its process, and cached reads do not spawn', async (t) => {
   const f = fixture(t);
   const cwd = f.workspace('ws');

@@ -55,7 +55,7 @@
     }
   },
   "devDependencies": {
-    "@getpaseo/plugin": "^0.16.0",
+    "@getpaseo/plugin": "0.20.1",
     "@types/node": "^22.10.2",
     "@types/react": "^19.3.0",
     "typescript": "^5.9.3",
