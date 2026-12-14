@@ -1,4 +1,5 @@
 require('./register-typescript.cjs');
+const { locateDsh, runtimeResolver } = require('./dsh-runtime.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -93,22 +94,9 @@ test('a runtime that cannot say what runs fails instead of answering "nothing"',
 test('the bridge answers paseo/activity for its root and its own children, nothing else', async t => {
   // server.js imports DSH packages, so resolve them from the installed DSH the
   // same way child-bridge.test.cjs does; skip where DSH is not installed.
-  const { pathToFileURL } = require('node:url');
-  const { registerHooks } = require('node:module');
-  const { resolveDshCommand } = await import('../server/dsh-command.mjs');
-  const entry = resolveDshCommand(process.env.DSH_BINARY ?? 'dsh', process.env).args[0];
-  if (!entry || !fs.existsSync(entry)) return t.skip('local @deepseek-ai/dsh package directory not resolved');
-  const dshNodeModules = path.resolve(path.dirname(entry), '..', 'node_modules');
-  if (!fs.existsSync(path.join(dshNodeModules, '@deepseek-ai', 'dsh-brand'))) return t.skip('DSH internal dependencies not colocated');
-  const parentURL = pathToFileURL(path.join(dshNodeModules, '_resolver.mjs')).href;
-  const hook = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (!specifier.startsWith('.') && !specifier.startsWith('node:') && !specifier.startsWith('file:')) {
-        try { return nextResolve(specifier, { ...context, parentURL }); } catch {}
-      }
-      return nextResolve(specifier, context);
-    },
-  });
+  const runtime = locateDsh();
+  if (runtime === undefined) return t.skip('installed dsh runtime not found for the bridge to load');
+  const hook = runtimeResolver(runtime.parentURL);
   t.after(() => hook.deregister?.());
 
   const { PaseoHarnessServer } = await import('../../dsh-bridge/lib/server.js');

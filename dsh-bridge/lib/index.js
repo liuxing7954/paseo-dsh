@@ -65,10 +65,31 @@ function normalizeAnswer(result) {
   throw new Error('paseo bridge: the client returned a malformed question answer');
 }
 
+/**
+ * The application's root context.
+ *
+ * Cordis 4.1 dropped the `ctx.root` property and exposes the root only as
+ * `ctx[Context.root]`. That symbol is registered with `Symbol.for('cordis.root')`,
+ * so the lookup works without the cordis package being resolvable from here (the
+ * bridge declares it as an optional peer). Older cordis releases only have the
+ * property, so keep both reachable.
+ */
+function rootContextOf(ctx) {
+  const viaSymbol = ctx[Symbol.for('cordis.root')];
+  if (viaSymbol !== undefined) return viaSymbol;
+  try {
+    return ctx.root;
+  } catch {
+    throw new Error(
+      'paseo bridge: this dsh runtime exposes no root context (cordis removed ctx.root without providing Context.root)',
+    );
+  }
+}
+
 function startBridge(ctx, config = {}) {
   const transport = new PaseoTransport(process.stdin, process.stdout);
   const server = new PaseoHarnessServer(ctx, transport, { adapters: config.adapters ?? {} });
-  const rootFiber = ctx.root.fiber;
+  const rootFiber = rootContextOf(ctx).fiber;
   let exitTask;
 
   const disposeAndExit = (code) => {

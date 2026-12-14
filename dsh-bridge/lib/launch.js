@@ -39,6 +39,35 @@ export function launchMcpConfigs(servers = {}, cwd) {
   });
 }
 
+/**
+ * Keep a launch-scoped MCP server's namespace from being silently replaced by a
+ * preset-scoped server that registers the same tool names.
+ *
+ * The snapshot is taken once, from the unscoped view — that is where these
+ * servers register. Re-listing an agent's scope per call would also raise
+ * `ToolCompositionError` whenever one name holds two definitions there, and the
+ * returned check runs before every tool call. DSH 0.3.0 dropped
+ * `tools.definitions(scope)`; `getAll` replaced it.
+ *
+ * @param tools - the DSH tool registry.
+ * @param prefixes - `mcp__<server>__` prefixes this launch owns.
+ * @returns a check that throws when an agent resolves one of those names to a
+ *   different definition. A name the agent cannot see at all is hidden by a
+ *   restriction, which is the preset's business, not a conflict.
+ */
+export function namespaceGuard(tools, prefixes) {
+  const own = (typeof tools.definitions === 'function' ? tools.definitions(undefined) : tools.getAll(undefined))
+    .filter(definition => prefixes.some(prefix => definition.name.startsWith(prefix)));
+  return agent => {
+    for (const definition of own) {
+      const visible = tools.get(definition.name, agent);
+      if (visible !== undefined && visible !== definition) {
+        throw new Error(`launch MCP namespace is also declared by the selected preset: ${definition.name}`);
+      }
+    }
+  };
+}
+
 /** Exact grants can resolve an ask, but never replace a denial or cancellation. */
 export function preapprovalGate(grants, matchesIdentity = () => true) {
   return async (exec, next) => {
@@ -96,13 +125,7 @@ export async function mountLaunchContext(ctx, params) {
     if (configs.length > 0) {
       const tools = ctx.get('tools');
       const prefixes = configs.map(({ config }) => `mcp__${config.serverName}__`);
-      const validate = agent => {
-        for (const definition of tools.definitions(agent)) {
-          if (prefixes.some(prefix => definition.name.startsWith(prefix)) && tools.get(definition.name) !== definition) {
-            throw new Error(`launch MCP namespace is also declared by the selected preset: ${definition.name}`);
-          }
-        }
-      };
+      const validate = namespaceGuard(tools, prefixes);
       disposers.push(ctx.on('agent/created', ({ agent }) => validate(agent)));
       // Check again after preset switches; restrictions may hide a tool, but a
       // scoped server must never silently replace the launch server's identity.

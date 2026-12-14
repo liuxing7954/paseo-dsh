@@ -25,6 +25,15 @@ const RED = "\u001b[31m";
 const DIM = "\u001b[2m";
 const RESET = "\u001b[0m";
 
+/**
+ * DSH lines this plugin is exercised on. The 0.2 line and the 0.3 line differ
+ * inside the bridge rather than at the RPC surface — cordis 4.2 moved `ctx.root`
+ * onto `Context.root` and dropped `tools.definitions` — and the bridge handles
+ * both, so a version mismatch here is not a warning. A line outside this list
+ * is: the bridge reads runtime internals, and those are what changed.
+ */
+const SUPPORTED_DSH_LINES = ["0.2", "0.3"];
+
 const results = [];
 function report(level, label, detail) {
   results.push(level);
@@ -84,9 +93,13 @@ export function runDoctor() {
   } else {
     const dshLine = line(dshVersion);
     const dshMM = dshLine.match(/(\d+)\.(\d+)/);
-    const pluginMM = pluginVersion.match(/^(\d+)\.(\d+)/);
-    if (dshMM && pluginMM && `${dshMM[1]}.${dshMM[2]}` !== `${pluginMM[1]}.${pluginMM[2]}`) {
-      report("warn", `dsh ${dshLine}`, `plugin ${pluginVersion} targets the ${pluginMM[1]}.${pluginMM[2]}.x DSH line`);
+    const dshMinor = dshMM ? `${dshMM[1]}.${dshMM[2]}` : undefined;
+    if (dshMinor !== undefined && !SUPPORTED_DSH_LINES.includes(dshMinor)) {
+      report(
+        "warn",
+        `dsh ${dshLine}`,
+        `plugin ${pluginVersion} is verified on dsh ${SUPPORTED_DSH_LINES.map((minor) => `${minor}.x`).join(" and ")}; the bridge reads runtime internals, so re-test before relying on this line`,
+      );
     } else {
       report("ok", `dsh ${dshLine}`);
     }
