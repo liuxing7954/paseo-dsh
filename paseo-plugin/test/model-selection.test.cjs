@@ -2,28 +2,21 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { registerHooks } = require('node:module');
 const { test } = require('node:test');
 const os = require('node:os');
 const cp = require('node:child_process');
+const { locateDsh, runtimeResolver } = require('./dsh-runtime.cjs');
 require('./register-typescript.cjs');
 const { createDshProvider } = require('../server/provider.ts');
 const { PROVIDER_CAPABILITIES, ProviderEventSchema } = require('@getpaseo/plugin/server/provider');
 
 async function contract(t) {
-  const { resolveDshCommand } = await import('../server/dsh-command.mjs');
-  const entry = resolveDshCommand(process.env.DSH_BINARY ?? 'dsh', process.env).args[0];
-  if (!entry) { t.skip('requires a local npm DSH installation'); return; }
-  const dependencies = path.resolve(path.dirname(entry), '..', 'node_modules');
+  const runtime = locateDsh();
+  if (runtime === undefined) { t.skip('requires a local npm DSH installation'); return; }
+  const dependencies = runtime.nodeModules;
   if (!fs.existsSync(path.join(dependencies, '@deepseek-ai/dsh-agent'))) { t.skip('DSH native agent API is unavailable'); return; }
-  const parentURL = pathToFileURL(path.join(dependencies, '_model-contract.mjs')).href;
-  const hook = registerHooks({ resolve(specifier, context, next) {
-    if (!specifier.startsWith('.') && !specifier.startsWith('node:') && !specifier.startsWith('file:')) {
-      try { return next(specifier, { ...context, parentURL }); } catch {}
-    }
-    return next(specifier, context);
-  } });
-  t.after(() => hook.deregister());
+  const hook = runtimeResolver(runtime.parentURL);
+  t.after(() => hook.deregister?.());
   const { AgentModel } = await import(pathToFileURL(path.join(dependencies, '@deepseek-ai/dsh-agent/lib/index.js')).href);
   const { PaseoHarnessServer } = await import('../../dsh-bridge/lib/server.js');
   return { AgentModel, PaseoHarnessServer };
