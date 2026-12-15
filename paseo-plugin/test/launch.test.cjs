@@ -47,3 +47,37 @@ test('launch system instructions are literal and disposable; grants require a la
   await dispose(); assert(removed);
   await assert.rejects(mountLaunchContext(ctx, { toolPolicy: { preapproved: [{ kind: 'mcp', server: 'missing', tool: 'x' }] } }), /same launch configuration/);
 });
+
+test('a launch MCP namespace is protected from a preset-scoped replacement and tolerates hidden tools', async () => {
+  const { namespaceGuard } = await launch;
+  const ours = { name: 'mcp__paseo__list_profiles', scope: 'launch' };
+  const foreign = { name: 'bash', scope: 'launch' };
+  const agent = { id: 'a' };
+  const asked = [];
+  // One registry per scenario: `definitions`/`getAll` is the unscoped snapshot,
+  // `get` answers as the agent's scope would.
+  const registry = (winner, legacy = false) => {
+    const list = () => [ours, foreign];
+    return {
+      ...(legacy ? { definitions: list } : { getAll: (scope) => { assert.equal(scope, undefined); return list(); } }),
+      get(name, scope) {
+        asked.push([name, scope]);
+        return name === ours.name ? winner : foreign;
+      },
+    };
+  };
+
+  namespaceGuard(registry(ours), ['mcp__paseo__'])(agent);
+  assert.deepEqual(asked, [[ours.name, agent]]);
+  assert.throws(
+    () => namespaceGuard(registry({ ...ours, scope: 'preset' }), ['mcp__paseo__'])(agent),
+    /launch MCP namespace is also declared by the selected preset: mcp__paseo__list_profiles/,
+  );
+  // Hidden by a restriction: DSH resolves nothing, which is the preset's business.
+  namespaceGuard(registry(undefined), ['mcp__paseo__'])(agent);
+  // 0.2.x runtimes still expose `definitions(scope)`; the same guard must hold there.
+  assert.throws(
+    () => namespaceGuard(registry({ ...ours, scope: 'preset' }, true), ['mcp__paseo__'])(agent),
+    /also declared by the selected preset/,
+  );
+});

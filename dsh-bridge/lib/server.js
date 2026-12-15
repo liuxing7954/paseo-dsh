@@ -508,10 +508,23 @@ export class PaseoHarnessServer {
 
   async closeChild(params) {
     const child = this.requireChild(params.sessionId);
-    const parent = this.ctx.agents.get(child.header.parentSession);
     const subagents = this.ctx.get('subagents');
-    if (parent === undefined || subagents?.drainChildren === undefined) throw new Error('DSH subagent teardown is unavailable');
-    await subagents.drainChildren(parent, [child.id]);
+    if (subagents?.drainChildren !== undefined) {
+      const parent = this.ctx.agents.get(child.header.parentSession);
+      if (parent === undefined) throw new Error('DSH subagent teardown is unavailable');
+      await subagents.drainChildren(parent, [child.id]);
+      return { closed: true };
+    }
+    // DSH 0.2.1 dropped `drainChildren`. Its replacement, `drainDescendants`, only
+    // accepts a subagent tree root and ignores ordinary members, so handing it this
+    // child would answer "closed" and stop nothing. A child with no work in flight
+    // has nothing left to release, so dismissing it is honest; a running one cannot
+    // be closed through any public API, and saying so keeps Paseo's list in step
+    // with the sessions DSH still holds.
+    const live = this.ctx.agents.get(child.id);
+    if (live !== undefined && live.status !== 'idle') {
+      throw new Error(`this dsh version cannot close a running subagent session: ${child.id}; interrupt it first`);
+    }
     return { closed: true };
   }
 

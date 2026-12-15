@@ -425,6 +425,69 @@ DSH 组合出来的目录、只是不写缓存，下一次读再按哈希重新�
 > **教训**：输入哈希适合当缓存键，不适合当成功条件。把"这份结果可能不是最新的"升级成"整个功能不可用"，
 > 在有任何外部写者的机器上就是永久故障；而且要重试的是读，不是让用户点重试。
 
+### 29. 升到 DSH 0.3.0 后 provider 打不开：`ctx.root` 没了
+
+**症状**：DSH 升级到 `0.3.0-rc.1` 后，Paseo 里这个 provider 一连就是
+`DeepSeek Harness did not answer paseo/catalog`（要等满 60 秒超时才报）。界面看不出别的线索。
+
+**根因**：`0.3.0` 捆绑的 cordis 是 `4.2.0`，它把 `ctx.root` 属性撤了——根上下文现在只以符号
+`ctx[Context.root]` 的形式存在，访问旧属性会被新的访问代理拦下：
+```
+paseo-bridge (dsh-paseo-bridge): Error: cannot get property "root" without inject
+    at startBridge (.../dsh-paseo-bridge/lib/index.js:71:25)
+```
+桥在 `startBridge` 里存了 `ctx.root.fiber`，准备退出时 dispose 它。它抛在建桥阶段，于是整个
+插件 entry 没激活，stdin/stdout 上没人应答——Paseo 只能看到"没人回答 catalog"。真正的原因
+只在子进程 stderr 里，Paseo 不从那里取错误。
+
+**修法**：`rootContextOf(ctx)` 先取 `ctx[Symbol.for('cordis.root')]`（cordis 用 `Symbol.for` 注册
+这个符号，所以不需要 cordis 包本身可解析——桥只把它声明成可选 peer），取不到再退回 `ctx.root`，
+两代 cordis 都能用；退出路径仍是"flush 传输 → dispose 根 fiber → `process.exit`"，语义不变。
+
+**顺手排掉的一个陷阱**：launcher 提供的 `appExit` 看着是官方替代品，但它**不能直接换掉**
+这里的 `process.exit`——成功时它只 `process.exitCode = code`，不强制退出；stdio 还开着时
+进程就一直挂着（实测被 launcher 的 5s 兜底计时器拖着）。所以这里保留显式退出。
+
+**同一轮排查还发现**：`tools.definitions(scope)` 在 `0.2.3-alpha.2` 起就从 tool registry
+里删掉了（只剩 `get` / `getAll`）。`launch.js` 用它做 MCP 命名空间冲突校验，所以只要 Paseo
+那次 launch 带了 `mcpServers`，建会话就 TypeError。
+
+`getAll(scope)` **不是**等价的替代品，这一点一开始写错了：它声明"同一个可见名字在决定作用域
+里有两份定义时抛 `ToolCompositionError`"，而 `validate` 挂在 `tools/pre-execute` 上，**每次工具
+调用都会跑**——真按这个写法改，遇到工具冲突时不是报一条清楚的错，而是让这个会话的每个工具调用
+都炸。最后改成：建挂载时从**无作用域视图**取一次自己的注册（`getAll(undefined)`，按
+`mcp__<server>__` 前缀过滤），之后每次只对自己那几个名字做 `tools.get(name, agent)` 的身份比对：
+返回 `undefined` 说明被 preset 的限制藏起来了（那是 preset 的事），返回别的定义才说明命名空间被
+顶掉了。建会话只枚举一次，每次工具调用只比几个名字。
+
+> **教训**：**升级运行时改的是别人家的内部属性，不是你的代码**。这类属性访问失败发生在插件
+> 加载阶段，最容易被上层的超时文案盖住——排查时先看子进程 stderr，别信界面。另外，看到"官方
+> 替代 API"时要确认它的**退出语义**和原来那几行是否一致，不然换完就变成进程不退出。
+
+### 30. 关闭子会话：`drainChildren` 从 0.2.1 起就没了
+
+**症状**：在 Paseo 里关掉一个 subagent 子会话，请求直接失败（`request.failed`），子会话还留在
+列表里；换到 DSH 0.3.0 上依旧如此。
+
+**根因**：桥用 `subagents.drainChildren(parent, [child.id])` 释放**单个**子会话。DSH `0.2.1-rc.2`
+起这个 API 没了，只剩 `drainDescendants(parents)`，而它的实现只认"树根"：
+
+```
+drainDescendants(parents) {
+  const roots = new Set(parents.filter((root) => this.ctx.agents.get(root.id) === root && this.rootOf(root) === root));
+```
+
+子会话的 `rootOf` 是它所在那棵树的根（不是它自己），所以传进去会被**静默忽略**——调它等于报告
+成功、什么都没停。
+
+**修法**：老运行时还有 `drainChildren` 就走老路；没有了以后按"有没有在跑的东西"判断——`agents.get(child.id)`
+为空就把这个子会话从 Paseo 的列表里关掉（DSH 侧本来就没有活动实例可释放），还在跑就干脆报错并说明
+`interrupt` 能停、关不掉。**不允许**在关不掉的时候回 `closed: true`。
+
+> **教训**：**"函数还在、作用范围变了"比"函数没了"更危险**。`drainDescendants` 名字像是
+> `drainChildren` 的替身，实际从"任意成员"缩到了"树根"。换 API 时读一遍实现里那句过滤，
+> 否则写出来的就是"报告成功、实际没做"——正是这个仓库最忌讳的静默降级。
+
 ---
 
 ## 已知限制（未修，有意为之）

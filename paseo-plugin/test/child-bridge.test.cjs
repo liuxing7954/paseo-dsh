@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+const { locateDsh, runtimeResolver } = require('./dsh-runtime.cjs');
 
 
 test('concurrent PTC calls retain exact child provenance, nested lineage and workflow IPC correlation', async () => {
@@ -34,26 +35,9 @@ test('concurrent PTC calls retain exact child provenance, nested lineage and wor
 });
 
 test('bridge prompt refuses steering when root or child agent is not running without enqueueing a duplicate turn', async (t) => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const { pathToFileURL } = require('node:url');
-  const { registerHooks } = require('node:module');
-  const { resolveDshCommand } = await import('../server/dsh-command.mjs');
-  const resolved = resolveDshCommand(process.env.DSH_BINARY ?? 'dsh', process.env);
-  const entry = resolved.args[0];
-  if (!entry || !fs.existsSync(entry)) return t.skip('local @deepseek-ai/dsh package directory not resolved');
-  const dshNodeModules = path.resolve(path.dirname(entry), '..', 'node_modules');
-  if (!fs.existsSync(path.join(dshNodeModules, '@deepseek-ai', 'dsh-brand'))) return t.skip('DSH internal dependencies not colocated');
-
-  const parentURL = pathToFileURL(path.join(dshNodeModules, '_resolver.mjs')).href;
-  const hook = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (!specifier.startsWith('.') && !specifier.startsWith('node:') && !specifier.startsWith('file:')) {
-        try { return nextResolve(specifier, { ...context, parentURL }); } catch {}
-      }
-      return nextResolve(specifier, context);
-    },
-  });
+  const runtime = locateDsh();
+  if (runtime === undefined) return t.skip('installed dsh runtime not found for the bridge to load');
+  const hook = runtimeResolver(runtime.parentURL);
   t.after(() => hook.deregister?.());
 
   const { PaseoHarnessServer } = await import('../../dsh-bridge/lib/server.js');
@@ -129,6 +113,17 @@ test('bridge prompt refuses steering when root or child agent is not running wit
   await server.prompt({ sessionId: 'child-1', delivery: 'steer', contentBlocks: [{ type: 'text', text: 'child-live' }] });
   assert.equal(childCalls.length, 1);
   assert.equal(childCalls[0].delivery, 'steer');
+
+  // Closing a child: this dsh has no per-member teardown (only 0.2.0's
+  // drainChildren did), so a running child is refused rather than reported
+  // closed, and an idle one is released from the list.
+  await assert.rejects(
+    () => server.closeChild({ sessionId: 'child-1' }),
+    /cannot close a running subagent session: child-1; interrupt it first/,
+  );
+  childStatus = 'idle';
+  assert.deepEqual(await server.closeChild({ sessionId: 'child-1' }), { closed: true });
+  await assert.rejects(() => server.closeChild({ sessionId: 'not-ours' }), /unknown native child session/);
 
   await server.shutdown();
 });
