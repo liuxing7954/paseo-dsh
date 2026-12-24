@@ -6,9 +6,10 @@
  * https://github.com/RoundRedDot/better-paseo
  *
  * Only the pieces this provider needs are implemented: a one-line reasoning
- * preview with a paced expanded body, and icon-led rows for the common DSH
- * tool kinds. Semantic rows the host already owns (questions, plans, todos,
- * subagents) are deliberately left to Paseo.
+ * preview with a paced expanded body, and icon-led rows for every DSH tool
+ * call — including sub-agent launches. Paseo's own semantic cards (the plan
+ * card, which renders the proposed plan Markdown, and worktree set-up) stay
+ * native.
  */
 import type {
   PluginClientContext,
@@ -675,6 +676,7 @@ type ToolKind =
   | "code"
   | "todo"
   | "question"
+  | "subagent"
   | "other";
 
 interface ToolLook {
@@ -750,7 +752,7 @@ function mcpName(name: string): { server: string; tool: string } | undefined {
   return match === null ? undefined : { server: match[1] ?? "", tool: match[2] ?? "" };
 }
 
-function toolKindOf(name: string, detail: Record<string, unknown> | undefined): ToolKind {
+export function toolKindOf(name: string, detail: Record<string, unknown> | undefined): ToolKind {
   const type = stringField(detail, "type");
   if (type === "shell") return "shell";
   if (type === "read") return "read";
@@ -758,6 +760,11 @@ function toolKindOf(name: string, detail: Record<string, unknown> | undefined): 
   if (type === "edit") return "edit";
   if (type === "search") return "search";
   if (type === "fetch") return "fetch";
+  // The bridge maps every delegation tool (`subagent`, `subagent_fork`,
+  // `workflow` and their PTC aliases) onto this native detail type, so it gets
+  // a launch row in the plugin's own style rather than the host's full-size
+  // tool badge.
+  if (type === "sub_agent") return "subagent";
   // These two carry no native detail shape, so their rows are chosen by name.
   if (name === "todo_write") return "todo";
   if (name === "ask_user_question") return "question";
@@ -769,6 +776,7 @@ function toolKindOf(name: string, detail: Record<string, unknown> | undefined): 
   if (name === "read_image") return "read";
   if (name === "web_fetch" || name === "webfetch") return "fetch";
   if (name === "bash" || name === "pwsh") return "shell";
+  if (name === "subagent" || name === "subagent_fork") return "subagent";
   return "other";
 }
 
@@ -809,7 +817,7 @@ function hostOf(url: string): string {
   return match?.[1] ?? url.trim();
 }
 
-function toolLook(data: ToolData): ToolLook {
+export function toolLook(data: ToolData): ToolLook {
   const detail = data.detail;
   const input = isRecord(detail?.input) ? detail.input : undefined;
   const kind = toolKindOf(data.name, detail);
@@ -897,6 +905,23 @@ function toolLook(data: ToolData): ToolLook {
         verb: "timeline.tool.question",
         target: firstLine(questionLines(input)) ?? data.name,
       };
+    case "subagent": {
+      // Our bridge writes the fixed label "Sub-agent / 子代理" because the
+      // host's native card prints `subAgentType` verbatim; for that label use
+      // the localized verb instead. A provider that names a specific
+      // sub-agent type (Explore, …) keeps that name as the row's verb.
+      const label = stringField(detail, "subAgentType");
+      const verb: ToolVerb = label === undefined || label === "Sub-agent / 子代理"
+        ? "timeline.tool.subagent"
+        : { text: label };
+      const description = firstLine(stringField(detail, "description"))
+        ?? firstLine(stringField(input, "description"))
+        ?? stringField(input, "name")
+        ?? firstLine(stringField(input, "prompt"))
+        ?? stringField(detail, "childSessionId")
+        ?? data.name;
+      return { icon: "Bot", verb, target: description };
+    }
     default:
       return {
         icon: "Wrench",
@@ -1016,6 +1041,26 @@ function toolContent(data: ToolData): string | undefined {
   if (kind === "question") {
     const lines = questionLines(input);
     return lines === "" ? undefined : lines;
+  }
+  if (kind === "subagent") {
+    // A launch marker: the drawer carries what the child was asked to do and
+    // the result (or launch log) the call returned. Rows persisted before the
+    // detail type existed only have `input`/`output`, so read both shapes.
+    const parts: string[] = [];
+    const description = firstLine(stringField(detail, "description"))
+      ?? firstLine(stringField(input, "description"));
+    if (description !== undefined) parts.push(description);
+    const prompt = stringField(input, "prompt")
+      ?? stringField(input, "task")
+      ?? stringField(input, "assignment");
+    if (prompt !== undefined) parts.push(prompt);
+    const log = stringField(detail, "log");
+    if (log !== undefined && log.trim() !== "") parts.push(log.trim());
+    const output = detail.output;
+    if (typeof output === "string" && output.trim() !== "") parts.push(output.trim());
+    if (parts.length === 0 && input !== undefined) parts.push(JSON.stringify(input, null, 2));
+    const text = parts.join("\n\n").trim();
+    return text === "" ? undefined : text.length > 12000 ? `${text.slice(0, 12000)}\n…` : text;
   }
   const parts: string[] = [];
   switch (type) {
@@ -1645,14 +1690,14 @@ export function contributeTimeline(client: PluginClientContext): () => void {
           ) {
             return { items: [] };
           }
-          // Keep Paseo's richer cards for semantic helpers; every other tool gets
-          // the shared row so a provider-specific name never shows up bare, and an
-          // unfamiliar tool falls back to the generic wrench row instead of the
-          // host's own styling.
-          const nativeCard = type === "sub_agent"
-            || type === "worktree_setup"
-            || type === "plan";
-          if (nativeCard) return undefined;
+          // Paseo's plan card (Markdown with an approval outcome) and its
+          // worktree set-up card stay native; DSH produces neither detail
+          // type, and their host cards are semantic rather than tool rows.
+          // Every other tool call — sub-agent launches included — gets the
+          // shared row: an earlier version left `sub_agent` to the host and
+          // that card kept the host's full-size type while every other tool
+          // row was compact.
+          if (type === "plan" || type === "worktree_setup") return undefined;
           const error = item.error === null || item.error === undefined ? undefined : String(
             isRecord(item.error) && typeof item.error.message === "string" ? item.error.message : item.error,
           );

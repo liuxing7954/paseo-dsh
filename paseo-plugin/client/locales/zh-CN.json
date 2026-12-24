@@ -38,7 +38,8 @@
       "browser": "浏览器",
       "code": "运行代码",
       "tasks": "任务",
-      "question": "提问"
+      "question": "提问",
+      "subagent": "子代理"
     },
     "browser": {
       "open": "打开网页",

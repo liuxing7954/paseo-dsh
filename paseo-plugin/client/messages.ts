@@ -69,7 +69,8 @@ export type ToolVerbKey =
   | "timeline.tool.browser"
   | "timeline.tool.code"
   | "timeline.tool.tasks"
-  | "timeline.tool.question";
+  | "timeline.tool.question"
+  | "timeline.tool.subagent";
 
 export type BrowserVerbKey =
   | "timeline.browser.open"

@@ -515,6 +515,28 @@ Permissions，没有 **Preset** 下拉。照 README 手工往 `cordis.patch.yml`
 > **默认安装必须等于文档里的完整功能**；凡是"需要用户再配一步才有"的东西，都要问一句：
 > 这一步能不能由自举代劳？
 
+### 32. 通用兜底兜不住「开子代理」那一行
+
+**症状**：其他工具行都是插件自己的紧凑字号，只有子代理启动那一行还是宿主原字号；
+用户以为通用扳手行会兜住它。
+
+**根因**：`dsh-tool-row` 转换器在进入通用行之前先做了一步**原生卡片白名单**：
+`detail.type` 为 `sub_agent` / `worktree_setup` / `plan` 时直接 `return undefined`，把整条
+交给宿主绘制。底下的 `toolLook` 默认分支（Wrench + 工具名）确实在，但这一行根本没走到它。
+宿主对 `sub_agent` 的绘制是一个 `ToolCallBadge`，字号取 `theme.fontSize.base`，所以看起来
+"还是原大小"。而且只有直连 `subagent` 一定命中白名单，`subagent_fork` / `workflow` 在子
+会话挂上工具调用 id 之前走的是 `unknown` 详情（插件行），挂上之后 `timeline.subagent()`
+把它改写成 `sub_agent`——于是同一个工具调用中途还会从插件行变成宿主卡片。
+
+**修法**：白名单只保留 `plan`（计划卡要渲染 Markdown）；其余工具调用一律进插件的
+`dsh-tool` 行。`subagent` / `subagent_fork` 新增专用 kind：Bot 图标、本地化动词
+`timeline.tool.subagent`（中英各一份）、描述作为第二段；详情抽屉把输入里的 prompt 与
+结果 / 启动日志拼起来。没有 `sub_agent` 详情的旧持久化行按工具名同样识别为子代理行；
+不认识的工具仍落到 Wrench 通用行。
+
+> **教训**：**兜底只能兜住到达兜底的分支**。加白名单时要把"这一行最终由谁画、用什么字号"
+> 写清楚，否则白名单就是静默降级的入口——它不报错，只是让那一行悄悄换回宿主样式。
+
 ---
 
 ## 已知限制（未修，有意为之）

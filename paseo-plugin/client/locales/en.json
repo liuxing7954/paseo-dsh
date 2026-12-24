@@ -38,7 +38,8 @@
       "browser": "Browser",
       "code": "Code",
       "tasks": "Tasks",
-      "question": "Asked"
+      "question": "Asked",
+      "subagent": "Sub-agent"
     },
     "browser": {
       "open": "Open",
