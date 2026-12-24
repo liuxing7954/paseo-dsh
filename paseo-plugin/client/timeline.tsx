@@ -19,7 +19,7 @@ import { useAgent, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { translateForLabel, useTranslation } from "./i18n";
 import { FailedRow, guard, guardAsync, report, withPluginBoundary } from "./guard";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/react-native";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Animated,
   Easing,
@@ -60,16 +60,73 @@ const ImageView = Image as import("react").ComponentType<{
 
 import { z } from "zod";
 import { imagePreviewRpc, type ImageErrorCode } from "../shared/image-preview";
-import { TIMELINE_STYLE_DEFAULTS, timelineStyleSettings, type TimelineStyleValues } from "../shared/settings";
+import {
+  isTimelineActiveForProvider,
+  shouldTransformTimeline,
+  timelineStyleSettings,
+  type TimelineStyleValues,
+} from "../shared/settings";
+import {
+  applyStoredTimelineStyle,
+  bootstrapTimelineStyle,
+  getTimelineStyle,
+  subscribeTimelineStyle,
+} from "./timeline-style";
 import type { BrowserVerbKey, ToolVerb, ToolVerbKey } from "./messages";
 
 type Phase = "streaming" | "complete";
 type Theme = PluginTimelineItemProps<unknown>["theme"];
 
-/** Live presentation settings, falling back to the schema defaults while loading. */
+/** Live presentation settings, keeping the module store and host settings in lockstep. */
 function useTimelineStyle(): TimelineStyleValues {
   const state = useSettings(timelineStyleSettings);
-  return state.status === "ready" ? state.values : TIMELINE_STYLE_DEFAULTS;
+  const stored = useSyncExternalStore(subscribeTimelineStyle, getTimelineStyle, getTimelineStyle);
+  useEffect(() => {
+    if (state.status === "ready") {
+      applyStoredTimelineStyle(state.values, state.revision);
+    }
+  }, [state]);
+  return stored;
+}
+
+function rowAppearance(spacing: TimelineStyleValues, compact: boolean, theme: Theme) {
+  if (compact) {
+    return {
+      container: {
+        ...styles.row,
+        marginTop: spacing.rowMarginY,
+        marginBottom: 0,
+        paddingVertical: spacing.toolRowPaddingY,
+        minHeight: spacing.toolRowMinHeight,
+        gap: spacing.toolRowGap,
+      },
+      verb: styles.verb,
+      target: styles.target,
+      meta: styles.meta,
+      iconSize: 14,
+      chevronSize: 12,
+    };
+  }
+  return {
+    container: {
+      ...styles.row,
+      marginTop: 0,
+      marginBottom: 0,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+      minHeight: 36,
+      gap: 8,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+    },
+    verb: { ...styles.verb, fontSize: 14 },
+    target: { ...styles.target, fontSize: 14 },
+    meta: { ...styles.meta, fontSize: 12 },
+    iconSize: 16,
+    chevronSize: 14,
+  };
 }
 
 const reasoningSchema = z.object({
@@ -582,7 +639,7 @@ function DetailSheet({
   );
 }
 
-function ReasoningRow({ item, theme, layout }: PluginTimelineItemProps<ReasoningData>) {
+function ReasoningRow({ item, theme, layout, agentId }: PluginTimelineItemProps<ReasoningData>) {
   const { t } = useTranslation();
   const streaming = item.data.phase === "streaming";
   const inline = layout.platform === "web";
@@ -594,17 +651,12 @@ function ReasoningRow({ item, theme, layout }: PluginTimelineItemProps<Reasoning
     : firstSentence(text) || t("timeline.thinking.done");
   const revealed = usePacedText(text, streaming && open);
   const spacing = useTimelineStyle();
+  const provider = useAgent(agentId, (agent) => agent.provider);
+  const compact = isTimelineActiveForProvider(spacing, provider);
+  const appearance = rowAppearance(spacing, compact, theme);
   // The host closes every plugin row with the same fixed 16px gap, so the live
   // row uses the same margin as a completed one. Staying at or above -16 keeps
   // it clear of the row above.
-  const row = {
-    ...styles.row,
-    marginTop: spacing.rowMarginY,
-    marginBottom: 0,
-    paddingVertical: spacing.toolRowPaddingY,
-    minHeight: spacing.toolRowMinHeight,
-    gap: spacing.toolRowGap,
-  };
 
   return (
     <View>
@@ -614,19 +666,19 @@ function ReasoningRow({ item, theme, layout }: PluginTimelineItemProps<Reasoning
         onPress={() => (inline ? setOpen((value) => !value) : setOpen(true))}
         hitSlop={6}
         style={({ pressed }: { pressed: boolean }) => [
-          row,
-          pressed ? { backgroundColor: theme.colors.surface1, borderRadius: 6 } : null,
+          appearance.container,
+          pressed ? { backgroundColor: compact ? theme.colors.surface1 : theme.colors.surface2, borderRadius: compact ? 6 : 10 } : null,
         ]}
       >
         <View style={styles.lead}>
-          <Icon name="Brain" size={14} color={streaming ? theme.colors.accent : theme.colors.foregroundMuted} />
+          <Icon name="Brain" size={appearance.iconSize} color={streaming ? theme.colors.accent : theme.colors.foregroundMuted} />
         </View>
-        <Text style={[styles.verb, { color: theme.colors.foregroundMuted }]}>{t("timeline.thinking.verb")}</Text>
-        <Text numberOfLines={1} style={[styles.target, { color: theme.colors.foregroundMuted }]}>
+        <Text style={[appearance.verb, { color: theme.colors.foregroundMuted }]}>{t("timeline.thinking.verb")}</Text>
+        <Text numberOfLines={1} style={[appearance.target, { color: theme.colors.foregroundMuted }]}>
           {preview}
         </Text>
         <View style={{ transform: [{ rotate: inline && open ? "90deg" : "0deg" }] }}>
-          <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} />
+          <Icon name="ChevronRight" size={appearance.chevronSize} color={theme.colors.foregroundMuted} />
         </View>
       </Pressable>
       {inline && open ? (
@@ -1424,15 +1476,9 @@ function ToolRow({ item, theme, layout, agentId }: PluginTimelineItemProps<ToolD
     : undefined;
   const failed = data.status === "failed";
   const spacing = useTimelineStyle();
-  const live = data.status === "running" || data.phase === "streaming";
-  const row = {
-    ...styles.row,
-    marginTop: spacing.rowMarginY,
-    marginBottom: 0,
-    paddingVertical: spacing.toolRowPaddingY,
-    minHeight: spacing.toolRowMinHeight,
-    gap: spacing.toolRowGap,
-  };
+  const provider = useAgent(agentId, (agent) => agent.provider);
+  const compact = isTimelineActiveForProvider(spacing, provider);
+  const appearance = rowAppearance(spacing, compact, theme);
   const openSheet = useCallback(() => {
     if (content === undefined) return;
     setOpen((value) => (inline ? !value : true));
@@ -1445,35 +1491,35 @@ function ToolRow({ item, theme, layout, agentId }: PluginTimelineItemProps<ToolD
         onPress={openSheet}
         hitSlop={6}
         style={({ pressed }: { pressed: boolean }) => [
-          row,
-          pressed ? { backgroundColor: theme.colors.surface1, borderRadius: 6 } : null,
+          appearance.container,
+          pressed ? { backgroundColor: compact ? theme.colors.surface1 : theme.colors.surface2, borderRadius: compact ? 6 : 10 } : null,
         ]}
       >
         <View style={styles.lead}>
           {data.status === "running" ? (
             <RunningDot color={theme.colors.accent} />
           ) : look.mark === undefined ? (
-            <Icon name={look.icon} size={14} color={failed ? theme.colors.statusDanger : theme.colors.foregroundMuted} />
+            <Icon name={look.icon} size={appearance.iconSize} color={failed ? theme.colors.statusDanger : theme.colors.foregroundMuted} />
           ) : (
             <View style={[styles.mark, { borderColor: theme.colors.border }]}>
               <Text style={[styles.markText, { color: theme.colors.foregroundMuted }]}>{look.mark}</Text>
             </View>
           )}
         </View>
-        <Text style={[styles.verb, { color: failed ? theme.colors.statusDanger : theme.colors.foregroundMuted }]}>
+        <Text style={[appearance.verb, { color: failed ? theme.colors.statusDanger : theme.colors.foregroundMuted }]}>
           {verb}
         </Text>
-        <Text numberOfLines={1} style={[styles.target, { color: theme.colors.foregroundMuted }]}>
+        <Text numberOfLines={1} style={[appearance.target, { color: theme.colors.foregroundMuted }]}>
           {look.target}
         </Text>
         {data.status === "running" || data.status === "completed" ? null : (
-          <Text style={[styles.meta, { color: statusColor(data.status, theme) }]}>
+          <Text style={[appearance.meta, { color: statusColor(data.status, theme) }]}>
             {t(statusKey(data.status))}
           </Text>
         )}
         {content === undefined ? null : (
           <View style={{ transform: [{ rotate: inline && open ? "90deg" : "0deg" }] }}>
-            <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} />
+            <Icon name="ChevronRight" size={appearance.chevronSize} color={theme.colors.foregroundMuted} />
           </View>
         )}
       </Pressable>
@@ -1533,25 +1579,20 @@ function ToolRow({ item, theme, layout, agentId }: PluginTimelineItemProps<ToolD
  * One `todo_write` call yields one of these, so the tool row that produced it is
  * dropped once it completes and the list never appears twice.
  */
-function TodoRow({ item, theme, layout }: PluginTimelineItemProps<TodoData>) {
+function TodoRow({ item, theme, layout, agentId }: PluginTimelineItemProps<TodoData>) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const inline = layout.platform === "web";
   const window = useWindowDimensions();
   const spacing = useTimelineStyle();
+  const provider = useAgent(agentId, (agent) => agent.provider);
+  const compact = isTimelineActiveForProvider(spacing, provider);
+  const appearance = rowAppearance(spacing, compact, theme);
   const items = item.data.items;
   const total = items.length;
   const done = items.filter((entry) => entry.status === "completed").length;
   const content = checklist(items);
   const verb = t("timeline.tool.tasks");
-  const row = {
-    ...styles.row,
-    marginTop: spacing.rowMarginY,
-    marginBottom: 0,
-    paddingVertical: spacing.toolRowPaddingY,
-    minHeight: spacing.toolRowMinHeight,
-    gap: spacing.toolRowGap,
-  };
   return (
     <View>
       <Pressable
@@ -1560,19 +1601,19 @@ function TodoRow({ item, theme, layout }: PluginTimelineItemProps<TodoData>) {
         onPress={() => (inline ? setOpen((value) => !value) : setOpen(true))}
         hitSlop={6}
         style={({ pressed }: { pressed: boolean }) => [
-          row,
-          pressed ? { backgroundColor: theme.colors.surface1, borderRadius: 6 } : null,
+          appearance.container,
+          pressed ? { backgroundColor: compact ? theme.colors.surface1 : theme.colors.surface2, borderRadius: compact ? 6 : 10 } : null,
         ]}
       >
         <View style={styles.lead}>
-          <Icon name="ListChecks" size={14} color={theme.colors.foregroundMuted} />
+          <Icon name="ListChecks" size={appearance.iconSize} color={theme.colors.foregroundMuted} />
         </View>
-        <Text style={[styles.verb, { color: theme.colors.foregroundMuted }]}>{verb}</Text>
-        <Text numberOfLines={1} style={[styles.target, { color: theme.colors.foregroundMuted }]}>
+        <Text style={[appearance.verb, { color: theme.colors.foregroundMuted }]}>{verb}</Text>
+        <Text numberOfLines={1} style={[appearance.target, { color: theme.colors.foregroundMuted }]}>
           {`${done}/${total}`}
         </Text>
         <View style={{ transform: [{ rotate: inline && open ? "90deg" : "0deg" }] }}>
-          <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} />
+          <Icon name="ChevronRight" size={appearance.chevronSize} color={theme.colors.foregroundMuted} />
         </View>
       </Pressable>
       {inline && open ? (
@@ -1602,13 +1643,14 @@ function TodoRow({ item, theme, layout }: PluginTimelineItemProps<TodoData>) {
   );
 }
 
-export function contributeTimeline(client: PluginClientContext): () => void {
-  const cleanups = [
+function registerTimelineTransformers(client: PluginClientContext): Array<() => void> {
+  return [
     client.addTimelineTransformer({
       id: "dsh-reasoning-row",
       query: { itemType: "reasoning" },
       transform({ item, phase }) {
         return guard("timeline transformer dsh-reasoning", () => {
+          if (!shouldTransformTimeline(getTimelineStyle())) return undefined;
           if (item.type !== "reasoning" || item.text.trim() === "") return undefined;
           return {
             items: [{
@@ -1621,21 +1663,12 @@ export function contributeTimeline(client: PluginClientContext): () => void {
         }, undefined);
       },
     }),
-    client.addTimelineRenderer({
-      kind: "dsh-reasoning",
-      version: 1,
-      schema: reasoningSchema,
-      Component: withPluginBoundary<PluginTimelineItemProps<ReasoningData>>(
-        "dsh-reasoning",
-        ReasoningRow,
-        (props) => <FailedRow theme={props.theme} message={translateForLabel("timeline.row.renderFailed")} />,
-      ),
-    }),
     client.addTimelineTransformer({
       id: "dsh-todo-row",
       query: { itemType: "todo" },
       transform({ item }) {
         return guard("timeline transformer dsh-todo", () => {
+          if (!shouldTransformTimeline(getTimelineStyle())) return undefined;
           if (item.type !== "todo") return undefined;
           const items = item.items.flatMap((entry) => {
             const text = typeof entry.text === "string" ? entry.text : "";
@@ -1663,21 +1696,12 @@ export function contributeTimeline(client: PluginClientContext): () => void {
         }, undefined);
       },
     }),
-    client.addTimelineRenderer({
-      kind: "dsh-todo",
-      version: 1,
-      schema: todoSchema,
-      Component: withPluginBoundary<PluginTimelineItemProps<TodoData>>(
-        "dsh-todo",
-        TodoRow,
-        (props) => <FailedRow theme={props.theme} message={translateForLabel("timeline.row.renderFailed")} />,
-      ),
-    }),
     client.addTimelineTransformer({
       id: "dsh-tool-row",
       query: { itemType: "tool_call" },
       transform({ item, phase }) {
         return guard("timeline transformer dsh-tool", () => {
+          if (!shouldTransformTimeline(getTimelineStyle())) return undefined;
           if (item.type !== "tool_call") return undefined;
           const detail = isRecord(item.detail) ? item.detail : undefined;
           const type = stringField(detail, "type");
@@ -1719,6 +1743,31 @@ export function contributeTimeline(client: PluginClientContext): () => void {
         }, undefined);
       },
     }),
+  ];
+}
+
+export function contributeTimeline(client: PluginClientContext): () => void {
+  const rendererCleanups = [
+    client.addTimelineRenderer({
+      kind: "dsh-reasoning",
+      version: 1,
+      schema: reasoningSchema,
+      Component: withPluginBoundary<PluginTimelineItemProps<ReasoningData>>(
+        "dsh-reasoning",
+        ReasoningRow,
+        (props) => <FailedRow theme={props.theme} message={translateForLabel("timeline.row.renderFailed")} />,
+      ),
+    }),
+    client.addTimelineRenderer({
+      kind: "dsh-todo",
+      version: 1,
+      schema: todoSchema,
+      Component: withPluginBoundary<PluginTimelineItemProps<TodoData>>(
+        "dsh-todo",
+        TodoRow,
+        (props) => <FailedRow theme={props.theme} message={translateForLabel("timeline.row.renderFailed")} />,
+      ),
+    }),
     client.addTimelineRenderer({
       kind: "dsh-tool",
       version: 1,
@@ -1730,8 +1779,28 @@ export function contributeTimeline(client: PluginClientContext): () => void {
       ),
     }),
   ];
+
+  let transformerCleanups: Array<() => void> = [];
+  const syncTransformers = () => {
+    const active = shouldTransformTimeline(getTimelineStyle());
+    if (active && transformerCleanups.length === 0) {
+      transformerCleanups = registerTimelineTransformers(client);
+    } else if (!active && transformerCleanups.length > 0) {
+      const toDispose = transformerCleanups;
+      transformerCleanups = [];
+      for (const cleanup of toDispose) cleanup();
+    }
+  };
+
+  syncTransformers();
+  const unsubscribeStyle = subscribeTimelineStyle(syncTransformers);
+  bootstrapTimelineStyle(client);
+
   return () => {
-    for (const cleanup of cleanups) cleanup();
+    unsubscribeStyle();
+    for (const cleanup of transformerCleanups) cleanup();
+    transformerCleanups = [];
+    for (const cleanup of rendererCleanups) cleanup();
   };
 }
 

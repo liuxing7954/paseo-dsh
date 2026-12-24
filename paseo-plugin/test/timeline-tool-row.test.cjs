@@ -202,3 +202,38 @@ test('a real DSH subagent call goes from TimelineBuilder through the transformer
   });
 });
 
+test('disabling the master toggle or leaving selected providers empty detaches transformers', () => {
+  const { applyTimelineStyle, getTimelineStyle } = require('../client/timeline-style.ts');
+  const { TIMELINE_STYLE_DEFAULTS } = require('../shared/settings.ts');
+  const active = new Set();
+  let disposedCount = 0;
+  const cleanup = contributeTimeline({
+    addTimelineTransformer({ id }) {
+      active.add(id);
+      return () => {
+        active.delete(id);
+        disposedCount += 1;
+      };
+    },
+    addTimelineRenderer() { return () => {}; },
+  });
+
+  try {
+    assert.deepEqual([...active].sort(), ['dsh-reasoning-row', 'dsh-todo-row', 'dsh-tool-row']);
+
+    applyTimelineStyle({ ...getTimelineStyle(), enabled: false });
+    assert.equal(active.size, 0);
+    assert.equal(disposedCount, 3);
+
+    applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, enabled: true, providerMode: 'selected', enabledProviders: [] });
+    assert.equal(active.size, 0);
+
+    applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, enabled: true, providerMode: 'selected', enabledProviders: ['deepseek-harness-native'] });
+    assert.deepEqual([...active].sort(), ['dsh-reasoning-row', 'dsh-todo-row', 'dsh-tool-row']);
+  } finally {
+    applyTimelineStyle(TIMELINE_STYLE_DEFAULTS);
+    cleanup();
+    assert.equal(active.size, 0);
+  }
+});
+

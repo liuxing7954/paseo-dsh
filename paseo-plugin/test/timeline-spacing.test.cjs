@@ -6,7 +6,9 @@ const {
   LANGUAGE_DEFAULTS,
   TIMELINE_STYLE_DEFAULTS,
   TIMELINE_STYLE_KEYS,
+  isTimelineActiveForProvider,
   languageSettings,
+  shouldTransformTimeline,
   timelineStyleSettings,
 } = require('../shared/settings.ts');
 
@@ -21,10 +23,15 @@ test('one margin keeps streaming and completed rows in lockstep', () => {
   assert.deepEqual(TIMELINE_STYLE_DEFAULTS, defaults, 'TIMELINE_STYLE_DEFAULTS must mirror the schema');
   assert.deepEqual(
     [...TIMELINE_STYLE_KEYS].sort(),
-    Object.keys(defaults).sort(),
-    'the settings screen must expose every schema field exactly once',
+    Object.keys(defaults)
+      .filter((key) => !['enabled', 'providerMode', 'enabledProviders'].includes(key))
+      .sort(),
+    'the settings screen must expose every numeric schema field exactly once',
   );
 
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.providerMode, 'all');
+  assert.deepEqual(defaults.enabledProviders, []);
   assert.equal(defaults.rowMarginY, -8);
   assert.equal(VISIBLE_ROW_GAP, 8);
 });
@@ -32,31 +39,58 @@ test('one margin keeps streaming and completed rows in lockstep', () => {
 test('v4 keeps the tool-row value when the two margins collapse', () => {
   assert.deepEqual(
     timelineStyleSettings.migrate({ toolRowMarginY: -8, liveReasoningRowMarginY: -8 }, 4),
-    { rowMarginY: -8 },
+    { rowMarginY: -8, enabled: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({ toolRowMarginY: 4, liveReasoningRowMarginY: 16 }, 4),
-    { rowMarginY: 4 },
+    { rowMarginY: 4, enabled: true, providerMode: 'all', enabledProviders: [] },
   );
 });
 
 test('v3 and older collapse without resetting deliberate tuning', () => {
   assert.deepEqual(
     timelineStyleSettings.migrate({ toolRowMarginY: -16, liveReasoningRowMarginY: 16 }, 3),
-    { rowMarginY: -16 },
+    { rowMarginY: -16, enabled: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({ liveRowMarginY: 8 }, 1),
-    { rowMarginY: 8 },
+    { rowMarginY: 8, enabled: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({}, 1),
-    { rowMarginY: -8 },
+    { rowMarginY: -8, enabled: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({ rowMarginY: 2 }, 5),
-    { rowMarginY: 2 },
+    { rowMarginY: 2, enabled: true, providerMode: 'all', enabledProviders: [] },
   );
+  assert.deepEqual(
+    timelineStyleSettings.migrate({
+      rowMarginY: 2,
+      enabled: false,
+      providerMode: 'selected',
+      enabledProviders: ['deepseek-harness-native', '', 42],
+    }, 6),
+    {
+      rowMarginY: 2,
+      enabled: false,
+      providerMode: 'selected',
+      enabledProviders: ['deepseek-harness-native'],
+    },
+  );
+});
+
+test('master toggle and provider scope gate both transformers and per-row styles', () => {
+  assert.equal(shouldTransformTimeline({ enabled: true, providerMode: 'all', enabledProviders: [] }), true);
+  assert.equal(shouldTransformTimeline({ enabled: false, providerMode: 'all', enabledProviders: [] }), false);
+  assert.equal(shouldTransformTimeline({ enabled: true, providerMode: 'selected', enabledProviders: [] }), false);
+  assert.equal(shouldTransformTimeline({ enabled: true, providerMode: 'selected', enabledProviders: ['claude'] }), true);
+
+  assert.equal(isTimelineActiveForProvider({ enabled: true, providerMode: 'all', enabledProviders: [] }, 'claude'), true);
+  assert.equal(isTimelineActiveForProvider({ enabled: false, providerMode: 'all', enabledProviders: [] }, 'claude'), false);
+  assert.equal(isTimelineActiveForProvider({ enabled: true, providerMode: 'selected', enabledProviders: ['claude'] }, 'claude'), true);
+  assert.equal(isTimelineActiveForProvider({ enabled: true, providerMode: 'selected', enabledProviders: ['claude'] }, 'codex'), false);
+  assert.equal(isTimelineActiveForProvider({ enabled: true, providerMode: 'selected', enabledProviders: ['claude'] }, null), false);
 });
 
 test('language defaults to auto and accepts only the bundled catalogs', () => {

@@ -83,7 +83,7 @@
   "settings": {
     "title": "Display settings",
     "command": "DSH display settings",
-    "intro": "Row spacing and the language this plugin draws in. Language changes apply immediately; row spacing applies when you save.",
+    "intro": "Timeline optimization switch, provider scope, row spacing, and the language this plugin draws in. Toggles and language apply immediately; spacing applies when you save.",
     "save": "Save",
     "saving": "Saving…",
     "reset": "Restore defaults",
@@ -98,6 +98,25 @@
       "auto": "Automatic",
       "en": "English",
       "zhCN": "简体中文"
+    },
+    "enabled": {
+      "label": "Timeline optimization",
+      "hint": "Master switch for compact reasoning, tool, and task rows. Turning it off detaches the transformers and restores Paseo's native rows.",
+      "on": "On",
+      "off": "Off"
+    },
+    "scope": {
+      "label": "Apply to",
+      "hint": "Apply compact timeline rows to every agent provider or only to the providers you pick below.",
+      "all": "All agents",
+      "selected": "Selected providers"
+    },
+    "providers": {
+      "label": "Enabled providers",
+      "loading": "Loading providers…",
+      "loadFailed": "Could not load the full provider list. Saved entries and DeepSeek Harness remain selectable.",
+      "noneSelected": "No provider is selected, so the transformers are detached and every agent uses Paseo's native rows.",
+      "apiLimit": "Because Paseo's timeline transformer API does not expose the agent or provider, unselected providers fall back to standard card rows instead of host-native cards."
     },
     "field": {
       "rowMarginY": {

@@ -82,7 +82,7 @@
   "settings": {
     "title": "显示设置",
     "command": "DSH 显示设置",
-    "intro": "行间距和插件界面语言。语言选择立即生效，行间距保存后生效。",
+    "intro": "时间线优化开关、生效 provider 范围、行间距和插件界面语言。开关与语言立即生效，行间距保存后生效。",
     "save": "保存",
     "saving": "保存中…",
     "reset": "恢复默认",
@@ -97,6 +97,25 @@
       "auto": "自动",
       "en": "English",
       "zhCN": "简体中文"
+    },
+    "enabled": {
+      "label": "时间线优化",
+      "hint": "紧凑思考、工具、任务行的总开关。关闭后会注销转换器，完全退回 Paseo 原生行。",
+      "on": "开启",
+      "off": "关闭"
+    },
+    "scope": {
+      "label": "生效范围",
+      "hint": "选择对全部 agent provider 生效，还是只对下面勾选的 provider 生效。",
+      "all": "全部 agent",
+      "selected": "指定 provider"
+    },
+    "providers": {
+      "label": "启用的 provider",
+      "loading": "正在读取 provider 列表…",
+      "loadFailed": "无法读取完整 provider 列表，已保留已选项与 DeepSeek Harness。",
+      "noneSelected": "未选中任何 provider，转换器已注销，所有 agent 都使用 Paseo 原生行。",
+      "apiLimit": "受限于 Paseo 插件 API（转换器拿不到 agent 或 provider），未选中的 provider 会退回标准卡片样式，而不是宿主原生卡片。"
     },
     "field": {
       "rowMarginY": {

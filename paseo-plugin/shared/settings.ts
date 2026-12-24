@@ -12,7 +12,7 @@ import { z } from "zod";
 export const timelineStyleSettings = defineSettings({
   id: "timeline-style",
   scope: "host",
-  version: 5,
+  version: 6,
   migrate(values) {
     if (!isRecord(values)) return values;
     const {
@@ -21,6 +21,9 @@ export const timelineStyleSettings = defineSettings({
       toolRowMarginY,
       liveReasoningRowMarginY: _droppedLiveReasoning,
       rowMarginY,
+      enabled,
+      providerMode,
+      enabledProviders,
       ...rest
     } = values;
     // v1-v4 kept the tool-row and streaming-row margins apart. Both sit on the
@@ -35,9 +38,19 @@ export const timelineStyleSettings = defineSettings({
           ? liveRowMarginY
           : -8;
     rest["rowMarginY"] = merged;
+    // v6 adds the master toggle and per-provider scope; older files keep the
+    // previous always-on, all-provider behavior.
+    rest["enabled"] = typeof enabled === "boolean" ? enabled : true;
+    rest["providerMode"] = providerMode === "selected" ? "selected" : "all";
+    rest["enabledProviders"] = Array.isArray(enabledProviders)
+      ? enabledProviders.filter((item): item is string => typeof item === "string" && item !== "")
+      : [];
     return rest;
   },
   schema: z.object({
+    enabled: z.boolean().default(true),
+    providerMode: z.enum(["all", "selected"]).default("all"),
+    enabledProviders: z.array(z.string().min(1)).default([]),
     rowMarginY: z.number().min(-16).max(24).default(-8),
     toolRowPaddingY: z.number().min(0).max(12).default(0),
     toolRowMinHeight: z.number().min(12).max(64).default(16),
@@ -71,11 +84,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export type TimelineStyleValues = z.output<typeof timelineStyleSettings.schema>;
 export type TimelineStyleKey = keyof TimelineStyleValues;
+export type TimelineProviderMode = TimelineStyleValues["providerMode"];
+export type TimelineStyleNumericKey = Exclude<
+  TimelineStyleKey,
+  "enabled" | "providerMode" | "enabledProviders"
+>;
 
 export type LanguageValues = z.output<typeof languageSettings.schema>;
 export type LanguageChoice = LanguageValues["language"];
 
 export const TIMELINE_STYLE_DEFAULTS: TimelineStyleValues = {
+  enabled: true,
+  providerMode: "all",
+  enabledProviders: [],
   rowMarginY: -8,
   toolRowPaddingY: 0,
   toolRowMinHeight: 16,
@@ -89,9 +110,10 @@ export const LANGUAGE_DEFAULTS: LanguageValues = {
 };
 
 /**
- * Editor order for the settings screen. The label and hint text lives in the
- * client locale catalogs (`settings.field.<key>.label` / `.hint`), so the shared
- * contract carries keys only and the app language decides the wording.
+ * Numeric editor order for the settings screen. The label and hint text lives
+ * in the client locale catalogs (`settings.field.<key>.label` / `.hint`), so
+ * the shared contract carries keys only and the app language decides the
+ * wording.
  */
 export const TIMELINE_STYLE_KEYS = [
   "rowMarginY",
@@ -100,4 +122,24 @@ export const TIMELINE_STYLE_KEYS = [
   "toolRowGap",
   "commandMaxHeightRatio",
   "commandMinHeight",
-] as const satisfies readonly TimelineStyleKey[];
+] as const satisfies readonly TimelineStyleNumericKey[];
+
+/** Whether the plugin should keep its timeline transformers attached at all. */
+export function shouldTransformTimeline(
+  values: Pick<TimelineStyleValues, "enabled" | "providerMode" | "enabledProviders">,
+): boolean {
+  if (!values.enabled) return false;
+  if (values.providerMode === "selected" && values.enabledProviders.length === 0) return false;
+  return true;
+}
+
+/** Whether compact timeline styling applies to an agent with the given provider id. */
+export function isTimelineActiveForProvider(
+  values: Pick<TimelineStyleValues, "enabled" | "providerMode" | "enabledProviders">,
+  provider: string | null | undefined,
+): boolean {
+  if (!values.enabled) return false;
+  if (values.providerMode === "all") return true;
+  if (typeof provider !== "string" || provider === "") return false;
+  return values.enabledProviders.includes(provider);
+}

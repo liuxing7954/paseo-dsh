@@ -115,7 +115,7 @@ export function guardCleanup(label: string, run: () => Cleanup): Cleanup {
 }
 
 /** Stack/module markers that identify a failure as coming from this plugin. */
-const PLUGIN_MARKERS = /(dsh-paseo|paseo-dsh|dsh-plugins|guard\.tsx|i18n\.ts|icons\.tsx|timeline\.tsx)/i;
+const PLUGIN_MARKERS = /(dsh-paseo|paseo-dsh|dsh-plugins|guard\.tsx|i18n\.ts|icons\.tsx|timeline\.tsx|timeline-style\.ts)/i;
 
 function isPluginError(error: unknown): boolean {
   try {
