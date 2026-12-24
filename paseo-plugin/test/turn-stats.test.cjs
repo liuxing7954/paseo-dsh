@@ -204,10 +204,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     await new Promise((r) => setTimeout(r, 10));
   }
   const rows = events.slice(mark).filter((e) => e.item?.kind === 'dsh-stream-stats');
-  assert.equal(rows.length, 1, 'reasoning + text answer must produce the summary row');
-  assert.equal(rows[0].item.data.final, true);
-  assert.ok(Math.abs(rows[0].item.data.firstTokenMs - 200) < 1e-6);
-  assert.ok(Math.abs(rows[0].item.data.tokensPerSecond - 20) < 1e-6);
+  // Initial publish + post-completion refreshUsage update share one row id.
+  assert.equal(new Set(rows.map((r) => r.item.id)).size, 1, 'one stats row id');
+  assert.ok(rows.length >= 1, 'reasoning + text answer must produce the summary row');
+  const data = rows[rows.length - 1].item.data;
+  assert.equal(data.final, true);
+  assert.ok(Math.abs(data.firstTokenMs - 200) < 1e-6);
+  assert.ok(Math.abs(data.tokensPerSecond - 20) < 1e-6);
 });
 
 test('session totals accumulate across turns while speed covers only the current turn', async (t) => {
