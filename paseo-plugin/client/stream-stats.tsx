@@ -92,6 +92,10 @@ function StreamStatsRow({ item, theme, layout }: PluginTimelineItemProps<StreamS
       }
       return parts.length === 0 ? undefined : t("streamStats.tokensLine", { parts: parts.join(" · ") });
     },
+    sessionTokens(): string | undefined {
+      if (data.sessionTokens === undefined) return undefined;
+      return t("streamStats.sessionTokensLine", { tokens: formatNumber(data.sessionTokens) });
+    },
     route(): string | undefined {
       if (data.provider === undefined && data.model === undefined) return undefined;
       const route = [data.provider, data.model].filter((part) => part !== undefined).join(" / ");
@@ -184,7 +188,7 @@ function StreamStatsRow({ item, theme, layout }: PluginTimelineItemProps<StreamS
   }
   if (segments.length === 0) return null;
 
-  const details = [line.context(), line.tokens(), line.route(), line.tools()].filter(
+  const details = [line.context(), line.tokens(), line.sessionTokens(), line.route(), line.tools()].filter(
     (line): line is string => line !== undefined,
   );
 

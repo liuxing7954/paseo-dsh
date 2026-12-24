@@ -71,6 +71,7 @@
     "collapse": "Collapse answer stats",
     "contextLine": "Context  {{used}} / {{max}}  {{bar}}  {{percent}}%",
     "tokensLine": "Tokens  {{parts}}",
+    "sessionTokensLine": "Session total tokens  {{tokens}}",
     "tokenInput": "in {{tokens}}",
     "tokenCached": "cached {{tokens}}",
     "tokenOutput": "out {{tokens}}",

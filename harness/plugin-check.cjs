@@ -268,6 +268,7 @@ const check = (name, pass, detail) => {
   // A 1x1 PNG: tiny, valid, and unmistakably an image to anything downstream.
   const png =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const imageTurnMark = events.length;
   await conn.send({
     type: "session.prompt",
     sessionId,
@@ -282,11 +283,19 @@ const check = (name, pass, detail) => {
     },
   });
 
-  await until((e) => e.type === "session.turn" && e.state === "completed", "turn completed");
+  await untilSince(
+    imageTurnMark,
+    (e) => e.type === "session.turn" && e.sessionId === sessionId && e.state === "completed",
+    "turn completed",
+  );
   await sleep(1500);
 
+  // Only inspect events from the image turn itself: earlier `/goal` and idle
+  // refreshes also emit `session.usage`, with context occupancy but no token
+  // counts, and would otherwise satisfy or pollute these assertions.
+  const imageEvents = events.slice(imageTurnMark);
   // 1. usage
-  const usage = events.filter((e) => e.type === "session.usage");
+  const usage = imageEvents.filter((e) => e.type === "session.usage");
   const withNumbers = usage.filter(
     (e) => typeof e.usage?.inputTokens === "number" && typeof e.usage?.outputTokens === "number",
   );
@@ -338,13 +347,13 @@ const check = (name, pass, detail) => {
     );
   }
 
-  // 1c. streamed stats: the row under an answer reports first-token latency and
-  // throughput measured from live frames, not from the finished step.
-  const stats = events.filter(
+  // 1c. turn summary stats: one row is published at turn end under the final
+  // answer, reporting DSH Web's first-token latency and decode throughput.
+  const stats = imageEvents.filter(
     (e) => e.type === "timeline.item" && e.item?.type === "plugin" && e.item.kind === "dsh-stream-stats",
   );
   check(
-    "live frames produce a stream-stats row",
+    "turn completion produces a summary stats row",
     stats.length > 0 && typeof stats[0].item.data?.firstTokenMs === "number",
     stats.length > 0 ? JSON.stringify(stats[0].item.data) : "no dsh-stream-stats item",
   );
@@ -366,6 +375,13 @@ const check = (name, pass, detail) => {
     "the last stats row of a completed turn is flagged final",
     lastStats !== undefined && lastStats.item.data?.final === true,
     lastStats === undefined ? "no stats row" : JSON.stringify({ final: lastStats.item.data?.final }),
+  );
+  // Every stats row of this turn is one row id (mid-turn steps add none).
+  const turnStats = stats.filter((e) => e.item.data?.turns === 1);
+  check(
+    "turn emits only one stats row id (no per-step rows)",
+    turnStats.length > 0 && new Set(turnStats.map((e) => e.item.id)).size === 1,
+    `distinct ids=${new Set(turnStats.map((e) => e.item.id)).size}`,
   );
 
   // 2. the image block reached the model layer
@@ -414,7 +430,7 @@ const check = (name, pass, detail) => {
     `${imagePromptRows.length} row(s)`,
   );
 
-  const failed = events.filter((e) => e.type === "request.failed" || e.type === "session.runtime_failed");
+  const failed = imageEvents.filter((e) => e.type === "request.failed" || e.type === "session.runtime_failed");
   check("turn produced no failure event", failed.length === 0, failed.length ? JSON.stringify(failed[0]).slice(0, 140) : "");
 
   // 2b. a mislabeled image is accepted from its bytes, not its declared type

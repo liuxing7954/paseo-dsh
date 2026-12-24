@@ -71,6 +71,7 @@
     "collapse": "收起回答统计",
     "contextLine": "上下文  {{used}} / {{max}}  {{bar}}  {{percent}}%",
     "tokensLine": "Tokens  {{parts}}",
+    "sessionTokensLine": "会话累计 Tokens  {{tokens}}",
     "tokenInput": "输入 {{tokens}}",
     "tokenCached": "缓存 {{tokens}}",
     "tokenOutput": "输出 {{tokens}}",

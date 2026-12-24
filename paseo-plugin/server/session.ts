@@ -41,6 +41,15 @@ import {
   type DshPresetInfo,
 } from "./dsh-process";
 import { TimelineBuilder } from "./timeline";
+import {
+  createTurnTimingTotals,
+  foldAssistantTiming,
+  streamFirstTokenTime,
+  turnAverageTtftMs,
+  turnTokensPerSecond,
+  type OpenStepTiming,
+  type TurnTimingTotals,
+} from "./turn-stats";
 
 /** Modes Paseo offers in the composer. `plan` drives DSH's plan-mode service. */
 export const MODES: ProviderMode[] = [
@@ -235,23 +244,22 @@ export class DshSession {
    */
   #turnInterrupted = false;
   /**
-   * Whether the stats row is the newest timeline item. If tools arrive after
-   * it, the completed-turn footer belongs to the end of the turn rather than
-   * directly above this row, so the row must keep the default spacing.
+   * Whether the newest timeline item is an answer-only step's text. Tool calls
+   * or errors after that answer clear this so an earlier step's stats are never
+   * published dangling below unrelated trailing items.
    */
-  #statsIsTail = false;
-  /** Most recent stats row, so context and tool totals can update it in place. */
+  #statsRowIsTail = false;
+  /** Published stats row of the current turn, updated in place by usage refreshes. */
   #lastStats: { id: string; data: Record<string, unknown> } | undefined;
-  /** Per-step timing for the streamed-stats row. */
-  #streamStats:
-    | {
-        turn: number;
-        step: number;
-        startedAt: number;
-        firstTokenAt?: number;
-        lastTokenAt?: number;
-        endedAt?: number;
-      }
+  /**
+   * Current turn's timing totals and open step, folded by DSH Web's own
+   * `sessionStats` rules so tok/s and first-token latency match DSH's UI.
+   */
+  #turnTiming: TurnTimingTotals = createTurnTimingTotals();
+  #openStep: OpenStepTiming | undefined;
+  /** Last assistant message's own usage, shown on the expanded Tokens detail. */
+  #lastStepUsage:
+    | { outputTokens?: number; inputTokens?: number; cachedInputTokens?: number }
     | undefined;
   #live:
     | {
@@ -889,6 +897,7 @@ export class DshSession {
     text: string,
     revertToken?: { seq: number },
   ): void {
+    this.#statsRowIsTail = false;
     this.#options.emit({
       type: "timeline.item",
       sessionId: this.id,
@@ -1186,6 +1195,7 @@ export class DshSession {
         this.#toolStarts.clear();
         this.#turnTool = { count: 0, ms: 0 };
         this.#turnInterrupted = false;
+        this.#resetTurnTiming();
         // A later usage refresh must not rewrite the previous turn's row.
         this.#lastStats = undefined;
       }
@@ -1465,16 +1475,29 @@ export class DshSession {
   #completeTurn(): void {
     if (this.#turnId !== null) {
       const turnId = this.#turnId;
-      this.#turnId = null;
-      this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state: "completed" });
-      // Paseo renders the completed-turn footer (copy / model / time) beneath
-      // the answer only after this event, and reserves its own padding under
-      // that footer. Flag the last stats row in the same tick so the client can
-      // close the gap without first flashing the row in the wrong position.
-      if (this.#lastStats !== undefined && !this.#turnInterrupted && this.#statsIsTail) {
-        this.#lastStats.data = { ...this.#lastStats.data, final: true };
+      this.#openStep = undefined;
+      // Publish the turn's single summary row while the turn is still open so it
+      // lands directly after the final answer and above Paseo's footer, before
+      // the completion event clears the host's active turn id.
+      if (
+        this.#statsRowIsTail &&
+        !this.#turnInterrupted &&
+        this.#turnTiming.ttftSteps > 0
+      ) {
+        this.#lastStats = {
+          id: `stream-stats:${turnId}`,
+          data: {
+            ...this.#statsSummaryData(),
+            ...this.#contextFields(),
+            toolCalls: this.#turnTool.count,
+            ...(this.#turnTool.ms > 0 ? { toolMs: this.#turnTool.ms } : {}),
+            final: true,
+          },
+        };
         this.#emitStatsRow();
       }
+      this.#turnId = null;
+      this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state: "completed" });
       // The turn's request reported fresh provider usage; refresh occupancy now
       // so the readout is current even when no further turn arrives.
       void this.refreshUsage();
@@ -1547,66 +1570,90 @@ export class DshSession {
     if (event.type === "compaction/end") void this.refreshUsage();
 
     if (event.type === "tool/call" || event.type === "tool/result") this.#trackToolEvent(event);
+    const data = isRecord(event.data) ? event.data : {};
+    if (event.type === "step/start") {
+      this.#openStep = {
+        turn: typeof data.turn === "number" ? data.turn : 0,
+        step: typeof data.step === "number" ? data.step : 0,
+        startTime: typeof event.time === "number" ? event.time : Date.now(),
+      };
+    } else if (event.type === "assistant/attempt") {
+      // A step can retry (e.g. transient network error); the open step's start
+      // time stays anchored to `step/start`, matching DSH Web's sessionStats.
+      const open = this.#openStep;
+      if (
+        open !== undefined &&
+        data.turn === open.turn &&
+        data.step === open.step &&
+        open.firstTokenTime === undefined
+      ) {
+        const first = streamFirstTokenTime(data.stream);
+        if (first !== undefined) open.firstTokenTime = first;
+      }
+    }
     // The live text already reached the same row; the durable message is the
     // authoritative final snapshot and simply replaces it.
     if (event.type === "assistant/message") this.#flushLive();
-    for (const item of this.#timeline.consume(event)) this.#emitItem(item);
+    const emitted = this.#timeline.consume(event);
+    for (const item of emitted) this.#emitItem(item);
     if (event.type === "assistant/message") {
-      this.#accumulateTotals(isRecord(event.data) ? event.data : {});
-      this.#emitStreamStats(isRecord(event.data) ? event.data : {});
-    }
-    if (event.type === "turn/end" && this.#lastStats !== undefined) {
-      this.#lastStats.data = {
-        ...this.#lastStats.data,
-        toolCalls: this.#turnTool.count,
-        ...(this.#turnTool.ms > 0 ? { toolMs: this.#turnTool.ms } : {}),
-      };
-      this.#emitStatsRow();
+      this.#accumulateTotals(data);
+      this.#recordStepTiming(
+        data,
+        typeof event.time === "number" ? event.time : Date.now(),
+        // An answer-only step puts reasoning/text on the timeline (and its
+        // tool-call items, if any, would follow those and make this false).
+        emitted.length > 0 &&
+          emitted.every((item) => item.type === "assistant_message" || item.type === "reasoning"),
+      );
     }
   }
 
+  #resetTurnTiming(): void {
+    this.#turnTiming = createTurnTimingTotals();
+    this.#openStep = undefined;
+    this.#lastStepUsage = undefined;
+    this.#statsRowIsTail = false;
+  }
+
   /**
-   * Publish the per-step latency and throughput row beneath the answer.
-   *
-   * The numbers are measured from DSH's live frames, so a route that does not
-   * stream (no frames) simply gets no row instead of a fabricated duration.
-   * Output tokens come from the step's own usage record.
+   * Fold a settled step's timing into the turn totals. Nothing is emitted here:
+   * the single summary row is published at `#completeTurn`.
    */
-  #emitStreamStats(data: Record<string, unknown>): void {
-    const stats = this.#streamStats;
-    this.#streamStats = undefined;
-    if (stats === undefined || stats.firstTokenAt === undefined) return;
+  #recordStepTiming(
+    data: Record<string, unknown>,
+    eventTime: number,
+    answerOnly: boolean,
+  ): void {
+    const open = this.#openStep;
+    const result = foldAssistantTiming(this.#turnTiming, open, data, eventTime);
+    if (!result.closed) return;
+    this.#openStep = undefined;
     const usage = isRecord(data.usage) ? data.usage : undefined;
-    const outputTokens = typeof usage?.outputTokens === "number" ? usage.outputTokens : undefined;
-    const firstTokenMs = stats.firstTokenAt - stats.startedAt;
-    // Throughput needs a measured window between the first and the last text
-    // delta. A route that delivers the whole answer in one burst (or one chunk)
-    // has no observable window, so it reports latency only instead of a
-    // meaningless thousands-of-tokens-per-second figure.
-    const span =
-      stats.lastTokenAt === undefined ? 0 : stats.lastTokenAt - stats.firstTokenAt;
-    const measured = outputTokens !== undefined && span >= 50 ? outputTokens / (span / 1000) : undefined;
-    // A burst delivery has no real generation window; a value this high is a
-    // measurement artifact, not a speed anyone can use.
-    const tokensPerSecond = measured !== undefined && measured <= 3000 ? measured : undefined;
-    const turn = typeof data.turn === "number" ? data.turn : stats.turn;
-    const step = typeof data.step === "number" ? data.step : stats.step;
-    const statsData: Record<string, unknown> = {
-      firstTokenMs,
-      ...(tokensPerSecond === undefined ? {} : { tokensPerSecond }),
-      ...(outputTokens === undefined ? {} : { outputTokens }),
+    this.#lastStepUsage = {
+      ...(typeof usage?.outputTokens === "number" ? { outputTokens: usage.outputTokens } : {}),
       ...(typeof usage?.inputTokens === "number" ? { inputTokens: usage.inputTokens } : {}),
       ...(typeof usage?.cacheReadTokens === "number" ? { cachedInputTokens: usage.cacheReadTokens } : {}),
-      ...this.#contextFields(),
+    };
+    this.#statsRowIsTail = answerOnly;
+  }
+
+  /** Summary fields shared by the initial row and any in-place update. */
+  #statsSummaryData(): Record<string, unknown> {
+    const firstTokenMs = turnAverageTtftMs(this.#turnTiming);
+    const tokensPerSecond = turnTokensPerSecond(this.#turnTiming);
+    const last = this.#lastStepUsage;
+    return {
+      ...(firstTokenMs === undefined ? {} : { firstTokenMs }),
+      ...(tokensPerSecond === undefined ? {} : { tokensPerSecond }),
+      ...(last?.outputTokens === undefined ? {} : { outputTokens: last.outputTokens }),
+      ...(last?.inputTokens === undefined ? {} : { inputTokens: last.inputTokens }),
+      ...(last?.cachedInputTokens === undefined ? {} : { cachedInputTokens: last.cachedInputTokens }),
       provider: this.#route.provider,
       model: this.#route.model,
       ...(this.#thinkingOption === undefined ? {} : { thinkingOption: this.#thinkingOption }),
-      toolCalls: this.#turnTool.count,
-      ...(this.#turnTool.ms > 0 ? { toolMs: this.#turnTool.ms } : {}),
       ...this.#sessionFields(),
     };
-    this.#lastStats = { id: `stream-stats:${turn}:${step}`, data: statsData };
-    this.#emitStatsRow();
   }
 
   /** Fold one assistant message's turn, step and usage into the session totals. */
@@ -1700,7 +1747,7 @@ export class DshSession {
   }
 
   #emitItem(item: ProviderTimelineItem): void {
-    this.#statsIsTail = item.type === "plugin" && item.kind === "dsh-stream-stats";
+    this.#statsRowIsTail = false;
     this.#options.emit({ type: "timeline.item", sessionId: this.id, item });
   }
 
@@ -1725,11 +1772,6 @@ export class DshSession {
     }
     if (frame.type === "start") {
       this.#clearLive();
-      this.#streamStats = {
-        turn: frame.turn ?? 0,
-        step: frame.step ?? 0,
-        startedAt: Date.now(),
-      };
       this.#live = {
         attemptId: frame.attemptId,
         turn: frame.turn ?? 0,
@@ -1747,18 +1789,9 @@ export class DshSession {
     if (frame.type === "end") {
       this.#flushLive();
       this.#clearLive();
-      if (this.#streamStats !== undefined) this.#streamStats.endedAt = Date.now();
       return;
     }
     if (typeof frame.text !== "string") return;
-    const stats = this.#streamStats;
-    if (frame.kind === "text" && stats !== undefined) {
-      // Prefer DSH's own chunk timestamp (epoch ms, same clock) so IPC latency
-      // never stretches or compresses the measured generation window.
-      const at = typeof frame.time === "number" ? frame.time : Date.now();
-      if (stats.firstTokenAt === undefined) stats.firstTokenAt = at;
-      stats.lastTokenAt = at;
-    }
     if (frame.kind === "reasoning") live.reasoning += frame.text;
     else live.text += frame.text;
     if (live.timer !== undefined) return;

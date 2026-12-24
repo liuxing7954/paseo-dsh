@@ -28,11 +28,19 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  if(r.method==='paseo/catalog')result={providers:[{id:'fixture',name:'Fixture'}],models:[{provider:'fixture',id:'fixture',name:'Fixture'}],defaultProvider:'fixture',defaultModel:'fixture'};
  if(r.method==='session/prompt'){
   const now=Date.now();
+  const sev=(type,data)=>send({jsonrpc:'2.0',method:'session.event',params:{sessionId:'root',event:{type,time:now,data}}});
+  const st=(s)=>send({jsonrpc:'2.0',method:'session.status',params:{sessionId:'root',status:s}});
+  st('running');
+  sev('turn/start',{turn:1});
+  sev('step/start',{turn:1,step:1});
   stream({type:'start',attemptId:'a1',revision:0,turn:1,step:1});
   stream({type:'chunk',attemptId:'a1',revision:1,time:now,kind:'text',text:'Hello'});
   stream({type:'chunk',attemptId:'a1',revision:2,time:now+100,kind:'text',text:' there'});
   stream({type:'end',attemptId:'a1',revision:3,outcome:{kind:'committed'}});
-  send({jsonrpc:'2.0',method:'session.event',params:{sessionId:'root',event:{type:'assistant/message',data:{turn:1,step:1,usage:{outputTokens:4},message:{content:[{type:'text',text:'Hello there'}]}}}}});
+  sev('assistant/message',{turn:1,step:1,stream:[{type:'chunk',time:now,chunk:{type:'text-delta',text:'Hello'}}],usage:{outputTokens:4},message:{content:[{type:'text',text:'Hello there'}]}});
+  sev('step/end',{turn:1,step:1});
+  sev('turn/end',{turn:1,reason:{kind:'completed'}});
+  st('idle');
  }
  send({jsonrpc:'2.0',id:r.id,result});
  if(r.method==='shutdown')process.exit(0);
