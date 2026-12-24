@@ -28,7 +28,7 @@ DSH 侧是一个 profile bundle。
 | 图片（多模态） | ⚠️ 多数不承载 | ✅ 附件入库后按路由模态投递（需在 profile 声明图片模态） |
 | 斜杠命令 / 技能 | ⚠️ 多为命令子集 | ✅ `/` 菜单列出 DSH 命令与 user-invocable 技能；命令在运行时执行，技能按 `/name` 注入 |
 | 权限模式（沙箱） | ❌ 无统一开关 | ✅ composer 里的 **Permissions** 下拉，切换 DSH 的沙箱 + 审批预设 |
-| 人设预设（Preset） | ❌ | ✅ profile 挂了 agent-preset registry 时，composer 出现 **Preset** 下拉（建会话时选、首回合后锁定） |
+| 人设预设（Preset） | ❌ | ✅ 装好就有 **Preset** 下拉（默认带 registry 与 `standard` 预设）；之后装的 bundle 或插件登记的预设自动出现（建会话时选、首回合后锁定） |
 | 会话恢复 / 导入 | ❌ 无历史、无法导入 | ✅ 重开按 Paseo 的 `history: replay` 回放历史；**导入** DSH 原生会话（`session.list`，从 `~/.dsh/sessions` 列举） |
 | 对话 rewind | ❌ | ✅ 在用户消息上回退对话；DSH 用 fork 保留该消息之前的事件，不改动工作区文件 |
 | DSH Plugins 页 | — | ✅ 侧边栏页面列出 profile 的 bundle；启停、安装 registry 上声明 `dsh.bundle` 的包、卸载、检查更新；改动对新会话生效 |
@@ -314,27 +314,32 @@ Paseo composer 里有一个 **Permissions** 下拉，可随时切换预设（等
 
 改回默认就把 `mode` 设回 `workspace-write`、`policy` 设回 `ask`。改完重启 daemon。
 
-## 人设预设（Preset，可选）
+## 人设预设（Preset）
 
-DSH 的 agent preset 能把"人设 + 一套能力"打包成一个选项。插件**不强制**它——只有你的 profile
-挂了 `@deepseek-ai/dsh-agent-preset-registry` 并声明了 preset，composer 里才会出现 **Preset** 下拉。
+DSH 的 agent preset 能把"人设 + 一套能力"打包成一个选项。插件自带的 bridge 默认就挂好了
+预设注册表（`agent-preset-registry`）和一个 **`standard`** 预设，所以装完插件，composer 里就有
+**Preset** 下拉，不需要再手工配置。
 
 语义和 DSH 一致：**建会话时选，首个回合后锁定**（之后再改会被拒绝并弹回）。
 
-启用示例（profile 的 `cordis.patch.yml`）：
+- `standard` 不额外挂任何插件：宿主层的全部工具和 `system-prompt` 的人设原样生效，
+  默认会话的行为与没有预设时完全相同。
+- 之后装进 profile 的 bundle（DSH Plugins 页安装，或写进 `package.json` 的 `dsh.profile.bundles`）
+  只要 insert 一条 `@deepseek-ai/dsh-agent-preset` 行，新会话的 Preset 下拉就会多出这一项。
+- 插件在进程启动后自己调用 `agentPresets.register()` 登记的预设，会在登记后的一秒内
+  出现在**当前已打开会话**的下拉里，不用重开会话。
+
+想自己加一个预设，在 profile 的 `cordis.patch.yml` 里 insert 一行（这是 DSH 官方的做法）：
 
 ```yaml
 - insert:
-    - id: agent-preset-registry
-      name: '@deepseek-ai/dsh-agent-preset-registry'
-      config:
-        default: standard
-        selectedDefault: standard
-    - id: preset-standard
+    - id: preset-my-assistant
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: standard
-        order: 1
+        id: my-assistant        # 会话头里记录的预设 id，同名重复会登记失败
+        name: My Assistant      # 可选：下拉里显示的名字
+        description: 一句话说明   # 可选
+        order: 2                # 可选：下拉排序
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -345,7 +350,30 @@ DSH 的 agent preset 能把"人设 + 一套能力"打包成一个选项。插件
 
 > 想让某个人设自带额外工具（例如挂一个领域工具插件），把它加进对应 preset 的 `plugins:` 即可——
 > 插件对 preset 是"加法"：host 层的工具照常可用，preset 只负责人设与增量能力。
-> 建议把 host `system-prompt` 的人设清空（`personaPrefix: ''`），改由各 preset 自带，避免重复。
+> 挂了 `dsh-persona` 的预设会**替换**掉宿主 `system-prompt` 的人设前缀与后缀（不是叠加），
+> 所以只给需要换人设的预设挂它；`standard` 刻意不挂，就是为了保持默认行为不变。
+
+> 换默认预设：给注册表写 `selectedDefault`。改 bridge 自带的两行也用同样的方式——
+> profile 的 `cordis.patch.yml` 排在 bundle 之后，按 `id` 命中的条目会覆盖 bundle 里的那一行：
+
+```yaml
+- id: agent-preset-registry
+  config:
+    default: standard
+    selectedDefault: my-assistant
+```
+
+> 不想要预设功能：把两行都关掉（只关注册表的话，`preset-standard` 会一直等它，DSH 每次启动
+> 都会提示有一条条目未激活）：
+
+```yaml
+- id: agent-preset-registry
+  disabled: true
+- id: preset-standard
+  disabled: true
+```
+
+`npx paseo-dsh doctor` 会报告注册表当前是开、是关，还是 bridge 版本太旧尚未带上它。
 
 ## 版本策略
 
@@ -364,6 +392,7 @@ patch 是本插件自己的发布计数；完整提交记录见
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| Unreleased | — | **预设开箱可用**：插件首次建好的 profile 现在自带预设注册表和一个 `standard` 预设，装完插件 composer 里就有 **Preset** 下拉。此前 profile 不挂注册表，下拉不会出现，装进来的第三方预设包只能一直等一个不存在的注册表。`standard` 不挂任何插件，默认会话的工具与人设和以前完全一致。**新预设自动出现**：之后安装的 bundle 所声明的预设会进入新会话的下拉；插件在启动后自行登记的预设会在一秒内出现在已打开的会话里，不用重开会话。已经手工配置过注册表的 profile 不受影响，profile 里的同名条目仍然优先；不想要预设也可以关掉（见「人设预设」一节）。`paseo-dsh doctor` 新增一项注册表状态检查。 |
 | 0.2.28 | 2026-12-15 | **支持 DSH 0.3.0**：DSH 0.3.0 换了底层框架（cordis 4.2），上一版装上去会话根本起不来。现在同一份插件同时适配 DSH 0.2.x 与 0.3.x：桥按运行时能力选择根上下文与工具查询方式；MCP 服务器带来的工具在 0.3 上照常出现，而且不会被同名的人设工具悄悄顶掉；「关闭子会话」在没有可用接口时直接说明关不掉，不再报成功。**体检更准**：版本检查改为判断「插件实际验证过的 DSH 线」，装 0.3.0 不再提示只适配 0.2.x。**测试**：桥的两组测试在非 Windows 上也能真正运行（原来一律跳过）。感谢 @maddie 在 #34 的完整适配，以及 @knightcn1983 在 #31 的早期排查与修复。 |
 | 0.2.27 | 2026-12-11 | **声明模式权限等级**：为 `build`（`moderate` / `Shield`）与 `plan`（`planning` / `ShieldEllipsis`）补齐 `permissionTier` 与 `colorTier` 元数据，修复 Paseo ≥ 0.20.1 中 DSH `build` 通过 MCP 创建受控子 agent 被拒的问题；开发 SDK 升至 0.20.1。感谢 @fidelix 在 #32 / #33 的报告与修复。**目录缓存更耐并发修改**：`loadCatalog()` 按完整配置输入键控；遇到外部工具并发改写配置时自动重读一次，仍变化则不缓存返回而非整次失败；桥接层等待默认路由物化后再返回模型列表。**快捷入口与插件归属**：DSH Plugins 页与命令中心新增跳转到显示设置的入口；`stream-stats` 行使用实际注册的插件 ID 标记。 |
 | 0.2.26 | 2026-11-17 | **空闲回收前先问 DSH**：声明 `session.can_stop_runtime`，Paseo 一小时后回收会话前会先问 DSH；后台 shell、运行中的子代理、schedule 定时提醒还在跑时回答“不能停”，Paseo 保留运行时；桥查询 DSH 自己的 `workspace/session-activity`，查不到就失败而不是误报“可以停”。感谢 @eerraa 在 #23 的复现与修复。**问题回答不再丢结构**：Paseo 的问题卡只返回一个逗号拼接字符串，插件现在按题目自己的选项标签做最长匹配，选项标签放进 `selected`、手输文本放进 `custom`；含逗号的选项不再被拆开，模型收到的答案与用户实际选择一致。感谢 @eerraa 在 #25 的复现与修复。 |

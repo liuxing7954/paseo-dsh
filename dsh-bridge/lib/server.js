@@ -12,6 +12,8 @@
  *   would end, so Paseo's idle cleanup can wait for it (see `activity.js`).
  * - `paseo/question` is a *server -> client request*: the bridge sends it when
  *   the model calls the user-question tool and waits for the answer batch.
+ * - `paseo/presets/changed` is a notification: the roster of agent presets
+ *   changed after it was last read, so the composer can offer the new entry.
  *
  * @module dsh-paseo-bridge/server
  */
@@ -24,6 +26,17 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { runtimeActivity } from './activity.js';
 import { mountLaunchContext } from './launch.js';
 import { Subsessions } from './subsessions.js';
+
+/**
+ * How long after the first roster read the bridge keeps watching for presets
+ * that register late, and how often it looks.
+ *
+ * A plugin that registers presets itself does so within seconds of finding the
+ * `agentPresets` service. Anything later belongs to a bundle installed into
+ * the profile, which only a new process loads.
+ */
+const PRESET_WATCH_MS = 60_000;
+const PRESET_WATCH_INTERVAL_MS = 500;
 
 function encodedImage(block) {
   return block.type === 'image' && 'data' in block;
@@ -241,6 +254,9 @@ export class PaseoHarnessServer {
      * here and applied when the agent is created.
      */
     this.pendingPresets = new Map();
+
+    /** Stops the roster poll started by the first `presets()` read; see {@link PaseoHarnessServer.watchPresets}. */
+    this.presetWatch = undefined;
 
     /** sessionId -> { selection, dispose } for live per-agent model control. */
     this.controls = new Map();
@@ -749,15 +765,27 @@ export class PaseoHarnessServer {
     this.pendingPresets.set(sessionId, applied ?? id);
   }
 
-  /** Report the configured agent presets and the one this session runs. */
+  /**
+   * Report the configured agent presets and the one this session runs.
+   *
+   * Also starts watching the roster ({@link PaseoHarnessServer.watchPresets}):
+   * a preset that registers after this read still has to reach the composer.
+   */
   async presets(params) {
     const service = this.ctx.get('agentPresets');
     if (service === undefined) return { available: false, presets: [], current: null, default: null };
+    const info = await this.presetInfo(service, params.sessionId);
+    this.watchPresets(service, params.sessionId, JSON.stringify(info.presets));
+    return info;
+  }
+
+  /** The roster as the composer renders it, plus the preset this session runs. */
+  async presetInfo(service, sessionId) {
     const list = await service.list();
     return {
       available: true,
       default: service.defaultId ?? null,
-      current: this.currentPreset(params.sessionId),
+      current: this.currentPreset(sessionId),
       presets: list.map((preset) => ({
         id: preset.id,
         ...(preset.name === undefined ? {} : { name: preset.name }),
@@ -765,6 +793,54 @@ export class PaseoHarnessServer {
         ...(preset.broken === undefined ? {} : { broken: preset.broken }),
       })),
     };
+  }
+
+  /**
+   * Re-read the roster for a while and announce each change as a
+   * `paseo/presets/changed` notification carrying the new {@link presetInfo}.
+   *
+   * Why a poll: presets declared as loader rows (a bundle's patch, the
+   * profile patch) are settled before `initialize` answers, but a plugin may
+   * call `agentPresets.register()` itself as soon as it finds the service.
+   * That can land after Paseo has read the roster for the composer, and the
+   * registry emits no event for it. A failed or missing read is retried on
+   * the next tick; the registry going away ends nothing, since `presets()`
+   * reports that on its next call.
+   *
+   * The window closes after {@link PRESET_WATCH_MS}: a preset that appears
+   * later comes from a bundle installed into the profile, which only a new
+   * process loads.
+   *
+   * @param service - The profile's `agentPresets` service.
+   * @param sessionId - Session whose current preset the announcement carries.
+   * @param signature - Roster as the caller just read it, so a change between
+   *   that read and the first tick is announced rather than swallowed.
+   */
+  watchPresets(service, sessionId, signature) {
+    if (this.presetWatch !== undefined || this.shuttingDown) return;
+    const started = Date.now();
+    let last = signature;
+    const stop = () => {
+      clearInterval(timer);
+      this.presetWatch = undefined;
+    };
+    const timer = setInterval(async () => {
+      if (this.shuttingDown) return stop();
+      try {
+        const info = await this.presetInfo(service, sessionId);
+        if (this.shuttingDown) return stop();
+        const next = JSON.stringify(info.presets);
+        if (next === last) return;
+        last = next;
+        this.transport.notify('paseo/presets/changed', info);
+      } catch {
+        /* the roster could not be read this tick; the next one retries */
+      }
+      if (Date.now() - started >= PRESET_WATCH_MS) stop();
+    }, PRESET_WATCH_INTERVAL_MS);
+    timer.unref?.();
+    this.presetWatch = stop;
+    this.disposers.push(stop);
   }
 
   /**

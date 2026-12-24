@@ -615,6 +615,9 @@ class DshConnection implements ProviderConnection {
       persistence: { version: 1, data: { sessionId: dshSessionId } },
       ...(config.title === undefined ? {} : { title: config.title }),
     });
+    // From here the session may publish composer updates of its own, such as
+    // a preset that registered after the roster was first read.
+    session.configLive();
     this.#emit({ type: "session.config", sessionId, config: session.configState() });
     this.#emit({ type: "session.ready", requestId: input.requestId, sessionId });
   }

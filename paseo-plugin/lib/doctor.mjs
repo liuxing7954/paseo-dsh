@@ -77,6 +77,26 @@ function activeLines(text) {
     .join("\n");
 }
 
+/**
+ * Whether the profile patch sets `disabled: true` on the entry with `id`.
+ *
+ * An entry runs from its `id:` line to the next line at the same or a shallower
+ * indent, so a row nested under `insert:` is read the same way as a top-level
+ * override.
+ */
+function rowDisables(text, id) {
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => new RegExp(`^\\s*(?:-\\s+)?id:\\s*${id}\\s*$`).test(l));
+  if (at < 0) return false;
+  const indent = lines[at].match(/^\s*/)[0].length;
+  for (const l of lines.slice(at + 1)) {
+    if (l.trim() === "") continue;
+    if (l.match(/^\s*/)[0].length <= indent) break;
+    if (/^\s+disabled:\s*true\s*$/.test(l)) return true;
+  }
+  return false;
+}
+
 export function runDoctor() {
   const pluginVersion = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version;
   const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
@@ -161,6 +181,30 @@ export function runDoctor() {
       "model route not configured yet",
       `edit ${patchPath} (see the README install walkthrough) then restart the daemon`,
     );
+  }
+
+  // 3b. agent presets: the bridge ships the preset registry and a `standard`
+  // preset, which is what puts the Preset control in the composer and lets
+  // installed bundles add their own. A profile patch may switch it off.
+  const bridgePatchPath = join(bridgeDir, "cordis.patch.yml");
+  const bridgePatch = existsSync(bridgePatchPath) ? activeLines(readFileSync(bridgePatchPath, "utf8")) : "";
+  if (!/id:\s*agent-preset-registry\b/.test(bridgePatch)) {
+    report(
+      "warn",
+      "bridge bundle predates agent presets",
+      "this bridge ships no preset registry, so no Preset control appears and bundles that declare presets wait forever; restart the daemon so the plugin re-provisions the bridge",
+    );
+  } else if (rowDisables(active, "agent-preset-registry")) {
+    const standardPending = !rowDisables(active, "preset-standard");
+    report(
+      standardPending ? "warn" : "ok",
+      "agent presets off (profile disables the registry)",
+      standardPending
+        ? "also set `disabled: true` on `preset-standard`: it waits for the registry and DSH logs a pending entry on every start"
+        : undefined,
+    );
+  } else {
+    report("ok", "agent presets available", "registry + `standard` preset from the bridge; add more with a bundle or a profile patch");
   }
 
   // 4. credentials for every referenced apiKeyEnv

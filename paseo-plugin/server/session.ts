@@ -38,6 +38,7 @@ import {
   type DshUsage,
   type DshApprovalRequest,
   type DshAssistantStream,
+  type DshPresetInfo,
 } from "./dsh-process";
 import { TimelineBuilder } from "./timeline";
 
@@ -288,6 +289,12 @@ export class DshSession {
   #desiredPreset: string | null = null;
   #presetPending = false;
   /**
+   * Whether Paseo has been told this session is open. Until then a roster
+   * change is only recorded: `session.config` for a session Paseo does not
+   * know yet would arrive before its `session.opened`.
+   */
+  #configLive = false;
+  /**
    * Last usage snapshot published to Paseo. Paseo replaces its whole usage
    * record on every `session.usage`, so token counts and context occupancy must
    * always travel together; this is the complete picture they are merged into.
@@ -326,6 +333,11 @@ export class DshSession {
       onApproval: (request) => this.#onApproval(request),
       onRequestCancelled: (requestId) => this.#cancelPermissionRequest(requestId),
       onLog: (line) => this.#options.log(line),
+      // A plugin can register a preset after the bridge first read the roster
+      // for this session; offer it without making the user open a new one.
+      onPresetsChanged: (info) => {
+        void this.applyPresets(info, this.#configLive);
+      },
       onExit: (code, signal) => {
         if (this.#closed) return;
         this.#closed = true;
@@ -452,13 +464,25 @@ export class DshSession {
   }
 
   /**
-   * Read the agent presets the profile declares, for the composer. Optional: a
-   * profile that mounts no preset registry simply gets no Preset control.
+   * Read the agent presets the profile declares, for the composer. A profile
+   * that mounts no preset registry gets no Preset control.
    */
   async loadPresets(): Promise<void> {
-    const info = await this.#require().presets();
+    await this.applyPresets(await this.#require().presets(), false);
+  }
+
+  /**
+   * Record the roster the bridge reports. `announce` republishes the composer
+   * configuration, but only when the Preset control actually changed: a
+   * notification that repeats what the composer already shows would reset the
+   * model and mode controls to their stored values mid-edit.
+   *
+   * The current preset follows the bridge, which answers with the user's
+   * pending pick before the profile default, so a refresh never undoes a choice
+   * that is still being applied.
+   */
+  async applyPresets(info: DshPresetInfo, announce: boolean): Promise<void> {
     if (!info.available) return;
-    this.#preset = info.current ?? info.default;
     // A preset whose plugins failed to mount can still be listed. Mark it so the
     // composer does not offer it as a working choice: selecting it would be
     // rejected and silently snap back to the current preset.
@@ -466,10 +490,29 @@ export class DshSession {
     // The composer draws this label itself and the daemon has no idea which
     // language the app is showing, so the marker is written in both languages
     // instead of picking one.
-    this.#presetOptions = info.presets.map((preset) => ({
+    const options = info.presets.map((preset) => ({
       value: preset.id,
       label: `${preset.name ?? preset.id}${preset.broken === undefined ? "" : " (unavailable / 不可用)"}`,
     }));
+    const changed =
+      options.length !== this.#presetOptions.length ||
+      options.some((option, index) => {
+        const before = this.#presetOptions[index];
+        return before === undefined || before.value !== option.value || before.label !== option.label;
+      });
+    this.#presetOptions = options;
+    this.#preset = info.current ?? info.default;
+    if (announce && changed) {
+      this.#options.emit({ type: "session.config", sessionId: this.id, config: this.configState() });
+    }
+  }
+
+  /**
+   * Paseo has received `session.opened`; composer updates may be published
+   * from here on.
+   */
+  configLive(): void {
+    this.#configLive = true;
   }
 
   /**

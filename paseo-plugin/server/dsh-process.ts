@@ -161,12 +161,55 @@ export interface DshAssistantFrame {
   outcome?: { kind: "committed" | "abandoned" };
 }
 
+/** One agent preset the profile declares: a persona plus whatever it adds. */
+export interface DshPreset {
+  id: string;
+  name?: string;
+  description?: string;
+  /** Why the preset cannot be used, when its plugins failed to mount. */
+  broken?: string;
+}
+
+/** The profile's roster of agent presets, as the bridge reports it. */
+export interface DshPresetInfo {
+  /** False when the profile mounts no preset registry. The other fields are then empty. */
+  available: boolean;
+  presets: DshPreset[];
+  /** The preset this session runs; null before an agent composes one. */
+  current: string | null;
+  /** The preset a session gets when the caller names none. */
+  default: string | null;
+}
+
+function isPresetInfo(value: unknown): value is DshPresetInfo {
+  if (typeof value !== "object" || value === null) return false;
+  const info = value as Record<string, unknown>;
+  return (
+    info.available === true &&
+    Array.isArray(info.presets) &&
+    info.presets.every(
+      (preset) =>
+        typeof preset === "object" &&
+        preset !== null &&
+        typeof (preset as { id?: unknown }).id === "string",
+    ) &&
+    (typeof info.current === "string" || info.current === null) &&
+    (typeof info.default === "string" || info.default === null)
+  );
+}
+
 export interface DshProcessHandlers {
   onEvent(payload: DshSessionEvent): void;
   onAssistantStream?(frame: DshAssistantFrame, payload?: DshAssistantStream): void;
   onChild?(payload: Omit<DshStatusEvent, "status">): void;
   onApproval?(request: DshApprovalRequest): Promise<{ behavior: "allow" | "deny" }>;
   onRequestCancelled?(requestId: string): void;
+  /**
+   * The bridge noticed that the profile's preset roster changed after it was
+   * last read, typically because a plugin registered one late. Carries the
+   * full roster, in the shape `presets()` returns.
+   */
+  onPresetsChanged?(info: DshPresetInfo): void;
   onStatus(payload: DshStatusEvent): void;
   onQuestion(request: DshQuestionRequest): Promise<DshAnswer>;
   onLog(line: string): void;
@@ -438,20 +481,10 @@ export class DshProcess {
   }
 
   /** List the profile's agent presets and the one this session runs. */
-  async presets(): Promise<{
-    available: boolean;
-    presets: Array<{ id: string; name?: string; description?: string; broken?: string }>;
-    current: string | null;
-    default: string | null;
-  }> {
+  async presets(): Promise<DshPresetInfo> {
     return (await this.#request("paseo/presets", {
       sessionId: this.#options.sessionId,
-    })) as {
-      available: boolean;
-      presets: Array<{ id: string; name?: string; description?: string; broken?: string }>;
-      current: string | null;
-      default: string | null;
-    };
+    })) as DshPresetInfo;
   }
 
   /** List the DSH sessions a user could import into Paseo. */
@@ -615,6 +648,16 @@ export class DshProcess {
     if (method === "assistant.stream") {
       const params = frame.params as DshAssistantStream | undefined;
       if (params?.frame !== undefined) this.#options.onAssistantStream?.(params.frame, params);
+      return;
+    }
+    if (method === "paseo/presets/changed") {
+      // A malformed roster would put arbitrary labels in the composer, so it
+      // is reported rather than applied.
+      if (!isPresetInfo(frame.params)) {
+        this.#options.onProtocolError("malformed paseo/presets/changed notification from the bridge");
+        return;
+      }
+      this.#options.onPresetsChanged?.(frame.params);
       return;
     }
     if (method !== undefined) {

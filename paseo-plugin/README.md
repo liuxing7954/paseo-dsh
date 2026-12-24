@@ -36,8 +36,11 @@ What you get that the ACP boundary can't carry:
 - A `/` menu with DSH's registered commands **and** user-invocable skills
 - A **Permissions** select in the composer that switches DSH's sandbox preset
   (read-only / workspace-write / danger-full-access)
-- A **Preset** select when the profile declares agent presets — DSH's
-  persona+capability bundles, chosen at session start and locked once it begins
+- A **Preset** select in the composer from the start — the bundled bridge mounts
+  DSH's preset registry and a `standard` preset. DSH's persona+capability
+  bundles, chosen at session start and locked once it begins; presets from
+  bundles installed later, or registered by a plugin during startup, appear on
+  their own
 - Session **reopen and import**: a reopened session replays its conversation
   history, and native DSH sessions can be imported from Paseo
 - A **DSH Plugins** page in the sidebar that lists the profile's bundles and
@@ -93,8 +96,9 @@ ACP 承载不了、而这里都有：
 - `/` 菜单：列出 DSH 注册命令 **+** 用户可调用技能
 - composer 里的 **Permissions** 下拉：切换 DSH 沙箱预设
   （read-only / workspace-write / danger-full-access）
-- profile 声明了 agent preset 时的 **Preset** 下拉——人设 + 能力包，
-  建会话时选、首个回合后锁定
+- composer 里开箱即有的 **Preset** 下拉——自带的 bridge 默认挂好 DSH 预设注册表
+  与 `standard` 预设；人设 + 能力包，建会话时选、首个回合后锁定。之后安装的 bundle
+  所声明的预设、或插件在启动时自行登记的预设，都会自动出现
 - **会话恢复与导入**：重开会话会回放历史；并可从 Paseo 导入 DSH 原生会话
 - 左侧栏 **DSH Plugins** 页：列出 profile 里的 bundle，启停、安装、卸载、
   检查更新（新会话生效）

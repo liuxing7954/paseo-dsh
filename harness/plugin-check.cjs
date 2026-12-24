@@ -21,9 +21,15 @@
  *   npx tsc --noEmit false --outDir .dbg --declaration false \
  *     --module commonjs --moduleResolution node
  *   echo '{"type":"commonjs"}' > .dbg/package.json
+ *   cp server/*.mjs .dbg/server/      # plain JS is not tsc output
  *   cp ../harness/plugin-check.cjs .dbg/
  *   cd .dbg && node plugin-check.cjs
  *   rm -rf ../.dbg          # afterwards
+ *
+ * The check runs against whatever profile `DSH_HOME` / `DSH_PASEO_PROFILE`
+ * name and sends real prompts on that profile's default route. To keep a real
+ * install untouched, point both at a scratch home whose `cordis.patch.yml`
+ * carries a working route; the plugin provisions the rest on load.
  *
  * The type errors tsc prints under `--moduleResolution node` are expected; the
  * emitted JavaScript is what runs.
@@ -185,20 +191,20 @@ const check = (name, pass, detail) => {
       : "(empty command list)",
   );
 
-  // 0b. the agent-preset select is advertised when the profile declares presets.
+  // 0b. the agent-preset select is advertised. The bundled bridge mounts the
+  // registry and a `standard` preset, so it is missing only when the profile
+  // patch disables the registry or the installed bridge predates it.
   const presetSetting = events
     .filter((e) => e.type === "session.config")
     .flatMap((e) => e.config?.settings ?? [])
     .find((s) => s.id === "preset");
-  if (presetSetting !== undefined) {
-    check(
-      "→ preset setting advertised",
-      (presetSetting.options ?? []).length > 0,
-      `options=[${(presetSetting.options ?? []).map((o) => o.value).join(", ")}]`,
-    );
-  } else {
-    console.log("  (no agent-preset registry in this profile — preset select not expected)");
-  }
+  check(
+    "→ preset setting advertised",
+    presetSetting !== undefined && (presetSetting.options ?? []).length > 0,
+    presetSetting
+      ? `options=[${(presetSetting.options ?? []).map((o) => o.value).join(", ")}]`
+      : "(no preset setting: run `paseo-dsh doctor` to see why the registry is off)",
+  );
 
   // 0c. the permission setting is advertised and switching it moves the DSH preset.
   const permissionSetting = events

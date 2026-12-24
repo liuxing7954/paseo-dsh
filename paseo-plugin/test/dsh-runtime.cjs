@@ -51,6 +51,12 @@ function locateDsh() {
     // Flat install: <prefix>/node_modules/@deepseek-ai/dsh.
     const flat = usable(path.join(dir, 'node_modules'), path.join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
     if (flat !== undefined) return flat;
+    // npm global layout: <prefix>/bin/dsh beside <prefix>/lib/node_modules. The
+    // bin may be a wrapper script rather than a symlink, so realpath alone
+    // does not reach the package.
+    const lib = path.join(dir, 'lib', 'node_modules');
+    const global = usable(lib, path.join(lib, '@deepseek-ai', 'dsh', 'package.json'));
+    if (global !== undefined) return global;
     // Running from inside the package: it nests its runtime under node_modules.
     if (fs.existsSync(path.join(dir, 'package.json'))) {
       try {

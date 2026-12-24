@@ -488,6 +488,33 @@ drainDescendants(parents) {
 > `drainChildren` 的替身，实际从"任意成员"缩到了"树根"。换 API 时读一遍实现里那句过滤，
 > 否则写出来的就是"报告成功、实际没做"——正是这个仓库最忌讳的静默降级。
 
+### 31. 首次安装的 profile 没有预设注册表，Preset 下拉永远不出现
+
+**症状**：`paseo plugin add npm:paseo-dsh` 装完，composer 里只有模型 / 思考档位 / Build·Plan /
+Permissions，没有 **Preset** 下拉。照 README 手工往 `cordis.patch.yml` 里写了预设才有。装进来的
+第三方预设包（如 dsh-purge）装了也白装：它的日志停在 `timeout-waiting-registry`。
+
+**根因**：插件自举的 profile 只有 `@deepseek-ai/dsh-base` + bridge，两边的 patch 都没有
+`agent-preset-registry`。DSH 的预设必须向这个服务登记，而它默认只在 `dsh-web-app`（桌面端）
+和 0.3 的 `dsh-sdk-preset` 里被打开。桥的 `paseo/presets` 在服务缺席时老老实实返回
+`available: false`，插件就按"这个 profile 没有预设"处理——**两边都没报错，功能整个消失**。
+文档把它写成"可选，自己配"，等于把漏装变成了用户作业。
+
+**修法**：bridge 的 `cordis.patch.yml` 自己 insert 注册表和一个 `standard` 预设（`plugins: []`，
+不挂任何插件，默认会话的工具和人设与从前逐字相同——用假路由抓 `request/header` 和
+`system/message` 对比过）。已有 profile 升级插件后自动补上；用户手工写过的同名条目排在 bundle
+之后，DSH loader 保留后出现的那个，所以不冲突也不重复。想关掉就在 profile patch 里给两行都写
+`disabled: true`（只关注册表会让 `preset-standard` 一直 pending，每次启动多一条告警）。
+
+**同时补上"晚到的预设"**：loader 行声明的预设都在 `initialize` 之前就绪，但插件可以自己调
+`agentPresets.register()`，而且往往是在它找到服务之后的几百毫秒。那时 Paseo 已经为 composer
+读过一次列表，注册表又没有变更事件。桥现在在首次读取后的 60 秒内每 500ms 重读一次列表，变了就
+发 `paseo/presets/changed`，会话收到后只在**选项真的变了**时重发 `session.config`。
+
+> **教训**：这是「能力声明要和数据源一致」的反面——数据源（注册表）压根不在，声明得再对也没用。
+> **默认安装必须等于文档里的完整功能**；凡是"需要用户再配一步才有"的东西，都要问一句：
+> 这一步能不能由自举代劳？
+
 ---
 
 ## 已知限制（未修，有意为之）

@@ -29,3 +29,29 @@
 - insert:
     - id: tool-ask-user
       name: '@deepseek-ai/dsh-tool-ask-user'
+
+# Agent presets. The registry is the service every preset registers with, and
+# a profile without one has no Preset control: bundles the user installs later
+# that declare presets wait for a service that never starts.
+#
+# `standard` composes nothing (`plugins: []`). Every host-plane tool above and
+# the host persona still apply, so the default session behaves exactly as it
+# did before the registry existed. Giving it a persona would shadow the host
+# `system-prompt` prefix *and* suffix for every session, which is a behaviour
+# change, not a default.
+#
+# DSH 0.3 ships its own `agent-preset-registry` row in dsh-base, disabled. The
+# loader keeps the last entry that carries an id, so this row replaces it there
+# and is the only one on 0.2. A profile patch that inserts or overrides either
+# row by id likewise replaces what is written here.
+- insert:
+    - id: agent-preset-registry
+      name: '@deepseek-ai/dsh-agent-preset-registry'
+      config:
+        default: standard
+    - id: preset-standard
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: standard
+        order: 1
+        plugins: []

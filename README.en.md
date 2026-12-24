@@ -32,7 +32,7 @@ cache hits, and the composer holds **model / thinking level / Build·Plan / perm
 | Images (multimodal) | ⚠️ usually not carried | ✅ attachments are admitted and delivered by route modality (the profile must declare image input) |
 | Slash commands / skills | ⚠️ often a command subset | ✅ the `/` menu lists DSH commands and user-invocable skills; commands run in the runtime, skills are injected by `/name` |
 | Permission modes (sandbox) | ❌ no shared switch | ✅ **Permissions** dropdown in the composer switches DSH's sandbox and approval presets |
-| Agent presets | ❌ | ✅ when the profile mounts the agent-preset registry, a **Preset** dropdown appears (chosen at session creation, locked after the first turn) |
+| Agent presets | ❌ | ✅ the **Preset** dropdown is there from the start (the bridge ships the registry and a `standard` preset); presets from bundles installed later or registered by a plugin appear on their own (chosen at session creation, locked after the first turn) |
 | DSH Plugins page | — | ✅ sidebar page lists the profile's bundles; enable, install registry bundles, remove and update them; changes apply to new sessions |
 | Session resume / import | ❌ no history, no import | ✅ reopening replays history through Paseo's `history: replay`; **import** native DSH sessions (`session.list`, read from `~/.dsh/sessions`) |
 | Stop and keep chatting | — | ✅ cancels the current turn only; the session survives |
@@ -350,30 +350,40 @@ route):
 Set `mode` back to `workspace-write` and `policy` back to `ask` to restore the
 defaults, then restart the daemon.
 
-## Agent presets (optional)
+## Agent presets
 
 A DSH agent preset packages a persona and a set of capabilities as one choice.
-The plugin does **not** require it — the **Preset** dropdown appears only when
-your profile mounts `@deepseek-ai/dsh-agent-preset-registry` and declares
-presets.
+The bridge the plugin ships mounts the preset registry
+(`agent-preset-registry`) and a **`standard`** preset by default, so the
+**Preset** dropdown is there as soon as the plugin is installed; nothing has to
+be configured by hand.
 
 Semantics match DSH: **choose at session creation, locked after the first turn**
 (a later change is rejected and snaps back).
 
-Example (in the profile's `cordis.patch.yml`):
+- `standard` composes no plugins: every host-plane tool and the `system-prompt`
+  persona apply as they are, so a default session behaves exactly as it did
+  without presets.
+- A bundle installed into the profile later (through the DSH Plugins page, or
+  listed in `package.json` under `dsh.profile.bundles`) that inserts a
+  `@deepseek-ai/dsh-agent-preset` row adds its entry to the dropdown of every
+  new session.
+- A preset that a plugin registers itself after startup, by calling
+  `agentPresets.register()`, appears in the dropdown of the **already open**
+  session within a second, without reopening it.
+
+To add a preset of your own, insert a row in the profile's `cordis.patch.yml`
+(this is how DSH itself does it):
 
 ```yaml
 - insert:
-    - id: agent-preset-registry
-      name: '@deepseek-ai/dsh-agent-preset-registry'
-      config:
-        default: standard
-        selectedDefault: standard
-    - id: preset-standard
+    - id: preset-my-assistant
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: standard
-        order: 1
+        id: my-assistant        # recorded in the session header; a duplicate id fails to register
+        name: My Assistant      # optional: the name shown in the dropdown
+        description: One line.  # optional
+        order: 2                # optional: position in the dropdown
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -385,9 +395,37 @@ Example (in the profile's `cordis.patch.yml`):
 
 > To give a preset extra tools (for example a domain plugin), add it to that
 > preset's `plugins:`. Presets are additive: host tools stay available and a
-> preset only owns the persona and incremental capabilities. Prefer clearing the
-> host `system-prompt` persona (`personaPrefix: ''`) and letting each preset own
-> its own, to avoid duplication.
+> preset only owns the persona and incremental capabilities. A preset that
+> mounts `dsh-persona` **replaces** the host `system-prompt` persona prefix and
+> suffix for its sessions rather than adding to them, so mount it only on presets
+> that are meant to change the persona; `standard` deliberately does not, which
+> is what keeps the default unchanged.
+
+> To change the default preset, set `selectedDefault` on the registry. The same
+> technique edits either of the two rows the bridge ships: the profile's
+> `cordis.patch.yml` is applied after the bundles, and an entry addressed by
+> `id` replaces the bundle's row:
+
+```yaml
+- id: agent-preset-registry
+  config:
+    default: standard
+    selectedDefault: my-assistant
+```
+
+> To turn presets off, disable both rows. Disabling only the registry leaves
+> `preset-standard` waiting for it, and DSH reports a pending entry on every
+> start:
+
+```yaml
+- id: agent-preset-registry
+  disabled: true
+- id: preset-standard
+  disabled: true
+```
+
+`npx paseo-dsh doctor` reports whether the registry is on, off, or missing
+because the installed bridge predates it.
 
 ## Version policy
 
@@ -409,6 +447,7 @@ history is on
 
 | Version | Date | Changes |
 | --- | --- | --- |
+| Unreleased | — | **Presets work out of the box**: the profile the plugin provisions on first load now mounts the preset registry and a `standard` preset, so the **Preset** dropdown is in the composer as soon as the plugin is installed. Before, the profile mounted no registry, the dropdown never appeared, and third-party preset packages installed into it kept waiting for a registry that did not exist. `standard` composes no plugins, so a default session has exactly the tools and persona it had before. **New presets appear on their own**: presets declared by a bundle installed later show up in new sessions, and a preset a plugin registers after startup appears within a second in the session that is already open, without reopening it. A profile that already configures the registry by hand is unaffected, since its own rows still take precedence, and presets can be switched off (see "Agent presets"). `paseo-dsh doctor` gained a registry status check. |
 | 0.2.28 | 2026-12-15 | **DSH 0.3.0 support**: DSH 0.3.0 moved to cordis 4.2, and the previous release could not start a session. One build now supports both DSH 0.2.x and 0.3.x: the bridge chooses the root context and tool query path by runtime capability; MCP server tools appear on 0.3 and are not silently replaced by a same-named preset tool; "close child session" reports that it cannot close when no API is available instead of claiming success. **More accurate doctor**: the version check now asks which DSH line the plugin has actually been validated against, so 0.3.0 no longer warns that only 0.2.x is supported. **Tests**: the bridge test groups now run on non-Windows hosts too (they were always skipped before). Thanks to @maddie for #34 and @knightcn1983 for the earlier report and fix in #31. |
 | 0.2.27 | 2026-12-11 | **Explicit mode permission tiers**: publish `permissionTier`, `colorTier`, and icons for `build` (`moderate` / `Shield`) and `plan` (`planning` / `ShieldEllipsis`) so a DSH `build` session can create supervised child agents from other providers via Paseo MCP on Paseo ≥ 0.20.1; bump dev SDK to 0.20.1. Thanks to @fidelix for #32 and #33. **Resilient catalog cache**: key catalog reads on all configuration inputs, retry once on concurrent external edits and return uncached instead of failing the read, and wait for the default route to materialize before settling. **Settings links & plugin ID tagging**: link display settings from the DSH Plugins page and Command Center, and tag `stream-stats` rows with the registering plugin's ID. |
 | 0.2.26 | 2026-11-17 | **Ask DSH before idle cleanup**: the provider now declares `session.can_stop_runtime`, so Paseo asks before releasing a session after an hour of inactivity. A background shell, a running subagent or an active schedule keeps the runtime; the bridge answers from DSH's own `workspace/session-activity` waterfall and fails rather than reporting "nothing runs" when it cannot tell. Thanks to @eerraa for the reproduction and fix in #23. **Typed question answers keep their shape**: Paseo's question card returns one comma-joined string per question; the provider now matches the question's own option labels (longest first) and puts labels in `selected` and typed text in `custom`, so a label containing a comma is no longer split and the model sees what the user actually chose. Thanks to @eerraa for the reproduction and fix in #25. |
