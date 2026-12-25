@@ -12,7 +12,7 @@ import { z } from "zod";
 export const timelineStyleSettings = defineSettings({
   id: "timeline-style",
   scope: "host",
-  version: 6,
+  version: 7,
   migrate(values) {
     if (!isRecord(values)) return values;
     const {
@@ -22,6 +22,7 @@ export const timelineStyleSettings = defineSettings({
       liveReasoningRowMarginY: _droppedLiveReasoning,
       rowMarginY,
       enabled,
+      subagentCards,
       providerMode,
       enabledProviders,
       ...rest
@@ -41,6 +42,8 @@ export const timelineStyleSettings = defineSettings({
     // v6 adds the master toggle and per-provider scope; older files keep the
     // previous always-on, all-provider behavior.
     rest["enabled"] = typeof enabled === "boolean" ? enabled : true;
+    // v7 adds the independent rich sub-agent card toggle, enabled by default.
+    rest["subagentCards"] = typeof subagentCards === "boolean" ? subagentCards : true;
     rest["providerMode"] = providerMode === "selected" ? "selected" : "all";
     rest["enabledProviders"] = Array.isArray(enabledProviders)
       ? enabledProviders.filter((item): item is string => typeof item === "string" && item !== "")
@@ -49,6 +52,7 @@ export const timelineStyleSettings = defineSettings({
   },
   schema: z.object({
     enabled: z.boolean().default(true),
+    subagentCards: z.boolean().default(true),
     providerMode: z.enum(["all", "selected"]).default("all"),
     enabledProviders: z.array(z.string().min(1)).default([]),
     rowMarginY: z.number().min(-16).max(24).default(-8),
@@ -87,7 +91,7 @@ export type TimelineStyleKey = keyof TimelineStyleValues;
 export type TimelineProviderMode = TimelineStyleValues["providerMode"];
 export type TimelineStyleNumericKey = Exclude<
   TimelineStyleKey,
-  "enabled" | "providerMode" | "enabledProviders"
+  "enabled" | "subagentCards" | "providerMode" | "enabledProviders"
 >;
 
 export type LanguageValues = z.output<typeof languageSettings.schema>;
@@ -95,6 +99,7 @@ export type LanguageChoice = LanguageValues["language"];
 
 export const TIMELINE_STYLE_DEFAULTS: TimelineStyleValues = {
   enabled: true,
+  subagentCards: true,
   providerMode: "all",
   enabledProviders: [],
   rowMarginY: -8,

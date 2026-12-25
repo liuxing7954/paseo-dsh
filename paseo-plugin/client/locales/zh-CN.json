@@ -60,6 +60,47 @@
       "tooLargeHard": "图片超过 64MB 硬上限，无法预览",
       "unreadable": "无法读取图片",
       "detail": "{{message}}"
+    },
+    "subagentCard": {
+      "statusRunning": "运行中",
+      "statusCompleted": "已完成",
+      "statusFailed": "失败",
+      "statusCanceled": "已取消",
+      "starting": "正在启动…",
+      "working": "执行中…",
+      "tools_other": "{{count}} 次工具",
+      "expand": "详情",
+      "collapse": "收起",
+      "open": "打开面板 ›",
+      "openInSession": "仍在原生会话中打开 ›",
+      "renderFailed": "子代理卡片渲染失败。"
+    },
+    "subagentPanel": {
+      "title": "子代理",
+      "summary": "共 {{total}} 个 · {{running}} 个运行中",
+      "summaryIdle": "共 {{total}} 个",
+      "filterAll": "全部",
+      "filterRunning": "运行中 ({{count}})",
+      "filterFailed": "失败 ({{count}})",
+      "searchPlaceholder": "搜索名称或任务…",
+      "noMatches": "没有匹配的子代理",
+      "emptySession": "该会话暂无子代理",
+      "pick": "选择一个子代理查看详情",
+      "back": "返回列表",
+      "nativeSession": "原生会话 ›",
+      "modelDefault": "默认模型",
+      "effortDefault": "默认思考",
+      "effortOff": "关闭思考",
+      "effortLow": "低思考",
+      "effortMedium": "中思考",
+      "effortHigh": "高思考",
+      "effortMax": "极高思考",
+      "effortXhigh": "超高思考",
+      "roleUser": "任务",
+      "roleAssistant": "子代理回复",
+      "emptyChat": "暂无对话内容。",
+      "starting": "正在思考并执行任务…",
+      "renderFailed": "子代理面板渲染失败。"
     }
   },
   "streamStats": {
@@ -102,6 +143,12 @@
     "enabled": {
       "label": "时间线优化",
       "hint": "紧凑思考、工具、任务行的总开关。关闭后会注销转换器，完全退回 Paseo 原生行。",
+      "on": "开启",
+      "off": "关闭"
+    },
+    "subagentCards": {
+      "label": "子代理富卡片",
+      "hint": "将 DSH 子代理启动渲染为可展开的富卡片，展示实时活动并支持打开原生子代理会话。独立于上方时间线优化总开关；关闭后按当前时间线设置退回标准行或紧凑子代理行。",
       "on": "开启",
       "off": "关闭"
     },

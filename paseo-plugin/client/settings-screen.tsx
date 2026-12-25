@@ -48,6 +48,11 @@ const ENABLED_OPTIONS = [
   { value: false, label: "settings.enabled.off" },
 ] as const satisfies readonly { value: boolean; label: string }[];
 
+const SUBAGENT_CARDS_OPTIONS = [
+  { value: true, label: "settings.subagentCards.on" },
+  { value: false, label: "settings.subagentCards.off" },
+] as const satisfies readonly { value: boolean; label: string }[];
+
 const SCOPE_OPTIONS = [
   { value: "all", label: "settings.scope.all" },
   { value: "selected", label: "settings.scope.selected" },
@@ -273,6 +278,11 @@ export function TimelineSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     await persistStyle({ ...current, enabled });
   };
 
+  const setSubagentCards = async (subagentCards: boolean) => {
+    if (controlsDisabled || subagentCards === current.subagentCards) return;
+    await persistStyle({ ...current, subagentCards });
+  };
+
   const setProviderMode = async (providerMode: TimelineProviderMode) => {
     if (controlsDisabled || providerMode === current.providerMode) return;
     await persistStyle({ ...current, providerMode });
@@ -351,6 +361,31 @@ export function TimelineSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           })}
         </View>
         <Text style={styles.hint}>{t("settings.enabled.hint")}</Text>
+      </View>
+
+      <View style={styles.field}>
+        <Text style={styles.label}>{t("settings.subagentCards.label")}</Text>
+        <View style={styles.chipRow}>
+          {SUBAGENT_CARDS_OPTIONS.map((option) => {
+            const selected = current.subagentCards === option.value;
+            return (
+              <Pressable
+                key={String(option.value)}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={t(option.label)}
+                disabled={controlsDisabled}
+                onPress={() => guardAsync("subagent cards save", () => setSubagentCards(option.value))}
+                style={[styles.chip, selected ? styles.chipSelected : null]}
+              >
+                <Text style={[styles.chipLabel, selected ? styles.chipLabelSelected : null]}>
+                  {t(option.label)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <Text style={styles.hint}>{t("settings.subagentCards.hint")}</Text>
       </View>
 
       <View style={[styles.field, styles.dimmed]}>

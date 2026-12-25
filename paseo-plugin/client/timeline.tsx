@@ -72,6 +72,7 @@ import {
   getTimelineStyle,
   subscribeTimelineStyle,
 } from "./timeline-style";
+import { isDshSubagentItem } from "./subagent-card-store";
 import type { BrowserVerbKey, ToolVerb, ToolVerbKey } from "./messages";
 
 type Phase = "streaming" | "complete";
@@ -1703,6 +1704,7 @@ function registerTimelineTransformers(client: PluginClientContext): Array<() => 
         return guard("timeline transformer dsh-tool", () => {
           if (!shouldTransformTimeline(getTimelineStyle())) return undefined;
           if (item.type !== "tool_call") return undefined;
+          if (getTimelineStyle().subagentCards !== false && isDshSubagentItem(item)) return undefined;
           const detail = isRecord(item.detail) ? item.detail : undefined;
           const type = stringField(detail, "type");
           // A finished `todo_write` is drawn by the checklist row above; keeping

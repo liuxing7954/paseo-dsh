@@ -20,16 +20,18 @@ const VISIBLE_ROW_GAP = HOST_ROW_GAP + TIMELINE_STYLE_DEFAULTS.rowMarginY;
 
 test('one margin keeps streaming and completed rows in lockstep', () => {
   const defaults = timelineStyleSettings.schema.parse({});
+  assert.equal(timelineStyleSettings.version, 7);
   assert.deepEqual(TIMELINE_STYLE_DEFAULTS, defaults, 'TIMELINE_STYLE_DEFAULTS must mirror the schema');
   assert.deepEqual(
     [...TIMELINE_STYLE_KEYS].sort(),
     Object.keys(defaults)
-      .filter((key) => !['enabled', 'providerMode', 'enabledProviders'].includes(key))
+      .filter((key) => !['enabled', 'subagentCards', 'providerMode', 'enabledProviders'].includes(key))
       .sort(),
     'the settings screen must expose every numeric schema field exactly once',
   );
 
   assert.equal(defaults.enabled, true);
+  assert.equal(defaults.subagentCards, true);
   assert.equal(defaults.providerMode, 'all');
   assert.deepEqual(defaults.enabledProviders, []);
   assert.equal(defaults.rowMarginY, -8);
@@ -39,30 +41,30 @@ test('one margin keeps streaming and completed rows in lockstep', () => {
 test('v4 keeps the tool-row value when the two margins collapse', () => {
   assert.deepEqual(
     timelineStyleSettings.migrate({ toolRowMarginY: -8, liveReasoningRowMarginY: -8 }, 4),
-    { rowMarginY: -8, enabled: true, providerMode: 'all', enabledProviders: [] },
+    { rowMarginY: -8, enabled: true, subagentCards: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({ toolRowMarginY: 4, liveReasoningRowMarginY: 16 }, 4),
-    { rowMarginY: 4, enabled: true, providerMode: 'all', enabledProviders: [] },
+    { rowMarginY: 4, enabled: true, subagentCards: true, providerMode: 'all', enabledProviders: [] },
   );
 });
 
 test('v3 and older collapse without resetting deliberate tuning', () => {
   assert.deepEqual(
     timelineStyleSettings.migrate({ toolRowMarginY: -16, liveReasoningRowMarginY: 16 }, 3),
-    { rowMarginY: -16, enabled: true, providerMode: 'all', enabledProviders: [] },
+    { rowMarginY: -16, enabled: true, subagentCards: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({ liveRowMarginY: 8 }, 1),
-    { rowMarginY: 8, enabled: true, providerMode: 'all', enabledProviders: [] },
+    { rowMarginY: 8, enabled: true, subagentCards: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({}, 1),
-    { rowMarginY: -8, enabled: true, providerMode: 'all', enabledProviders: [] },
+    { rowMarginY: -8, enabled: true, subagentCards: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({ rowMarginY: 2 }, 5),
-    { rowMarginY: 2, enabled: true, providerMode: 'all', enabledProviders: [] },
+    { rowMarginY: 2, enabled: true, subagentCards: true, providerMode: 'all', enabledProviders: [] },
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({
@@ -74,6 +76,23 @@ test('v3 and older collapse without resetting deliberate tuning', () => {
     {
       rowMarginY: 2,
       enabled: false,
+      subagentCards: true,
+      providerMode: 'selected',
+      enabledProviders: ['deepseek-harness-native'],
+    },
+  );
+  assert.deepEqual(
+    timelineStyleSettings.migrate({
+      rowMarginY: 2,
+      enabled: false,
+      subagentCards: false,
+      providerMode: 'selected',
+      enabledProviders: ['deepseek-harness-native'],
+    }, 7),
+    {
+      rowMarginY: 2,
+      enabled: false,
+      subagentCards: false,
       providerMode: 'selected',
       enabledProviders: ['deepseek-harness-native'],
     },

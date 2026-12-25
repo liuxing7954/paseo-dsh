@@ -11,6 +11,7 @@ import {
   contributeTimelineSettings,
 } from "./client/settings-screen";
 import { contributeTimeline } from "./client/timeline";
+import { contributeSubagentCards } from "./client/subagent-card";
 
 
 function buildContributions(client: PluginClientContext) {
@@ -23,6 +24,7 @@ function buildContributions(client: PluginClientContext) {
   const cleanups = [
     guardCleanup("stream stats", () => contributeStreamStats(client)),
     guardCleanup("timeline", () => contributeTimeline(client)),
+    guardCleanup("subagent cards", () => contributeSubagentCards(client)),
     guardCleanup("timeline settings", () => contributeTimelineSettings(client)),
     guardCleanup("display settings command", () => contributeDisplaySettingsCommand(client)),
     guardCleanup("plugins screen", () => client.addScreen({

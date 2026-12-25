@@ -37,6 +37,8 @@ try {
 }
 
 const { contributeTimeline, toolKindOf, toolLook } = timeline;
+const { applyTimelineStyle, getTimelineStyle } = require('../client/timeline-style.ts');
+const { TIMELINE_STYLE_DEFAULTS } = require('../shared/settings.ts');
 
 function collect() {
   const transformers = new Map();
@@ -63,35 +65,71 @@ function toolCall(fields) {
   };
 }
 
-test('the dsh-tool transformer claims sub-agent launches instead of leaving them to the host card', () => {
-  const running = toolTransformer({
-    item: toolCall({
-      name: 'subagent',
-      status: 'running',
-      detail: {
-        type: 'sub_agent',
-        subAgentType: 'Sub-agent / 子代理',
-        description: 'Audit the migrations',
-        childSessionId: 'child-1',
-        log: '',
-      },
-    }),
-    phase: 'streaming',
-  });
-  assert.equal(running.items.length, 1);
-  assert.equal(running.items[0].type, 'plugin');
-  assert.equal(running.items[0].kind, 'dsh-tool');
-  assert.equal(running.items[0].data.name, 'subagent');
-  assert.equal(running.items[0].data.detail.type, 'sub_agent');
-  assert.equal(running.items[0].data.phase, 'streaming');
-
-  // Fork and workflow delegations share the detail type through the bridge.
-  for (const name of ['subagent_fork', 'workflow', 'custom_delegate']) {
+test('the dsh-tool transformer yields DSH sub-agents when subagentCards is enabled', () => {
+  assert.equal(getTimelineStyle().subagentCards, true);
+  for (const name of ['subagent', 'subagent_fork', 'workflow']) {
     const result = toolTransformer({
-      item: toolCall({ callId: `call-${name}`, name, detail: { type: 'sub_agent', description: `Run ${name}`, log: '' } }),
-      phase: 'complete',
+      item: toolCall({ callId: `call-yield-${name}`, name, detail: { type: 'sub_agent', description: `Run ${name}`, log: '' } }),
+      phase: 'streaming',
     });
-    assert.equal(result?.items[0]?.kind, 'dsh-tool', `${name} must not fall back to the host card`);
+    assert.equal(result, undefined, `${name} must yield to dsh-subagent-card`);
+  }
+  const labeled = toolTransformer({
+    item: toolCall({
+      callId: 'call-yield-label',
+      name: 'custom_delegate',
+      detail: { type: 'sub_agent', subAgentType: 'Sub-agent / 子代理', description: 'Run delegate', log: '' },
+    }),
+    phase: 'complete',
+  });
+  assert.equal(labeled, undefined, 'Sub-agent / 子代理 label must yield to dsh-subagent-card');
+
+  // Foreign sub-agent tools are still handled by dsh-tool-row, not yielded.
+  const foreign = toolTransformer({
+    item: toolCall({
+      callId: 'call-foreign',
+      name: 'task',
+      detail: { type: 'sub_agent', subAgentType: 'Explore', description: 'Explore repo', log: '' },
+    }),
+    phase: 'complete',
+  });
+  assert.equal(foreign?.items[0]?.kind, 'dsh-tool');
+});
+
+test('the dsh-tool transformer claims sub-agent launches when subagentCards is disabled', () => {
+  applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, subagentCards: false });
+  try {
+    const running = toolTransformer({
+      item: toolCall({
+        name: 'subagent',
+        status: 'running',
+        detail: {
+          type: 'sub_agent',
+          subAgentType: 'Sub-agent / 子代理',
+          description: 'Audit the migrations',
+          childSessionId: 'child-1',
+          log: '',
+        },
+      }),
+      phase: 'streaming',
+    });
+    assert.equal(running.items.length, 1);
+    assert.equal(running.items[0].type, 'plugin');
+    assert.equal(running.items[0].kind, 'dsh-tool');
+    assert.equal(running.items[0].data.name, 'subagent');
+    assert.equal(running.items[0].data.detail.type, 'sub_agent');
+    assert.equal(running.items[0].data.phase, 'streaming');
+
+    // Fork and workflow delegations share the detail type through the bridge.
+    for (const name of ['subagent_fork', 'workflow', 'custom_delegate']) {
+      const result = toolTransformer({
+        item: toolCall({ callId: `call-${name}`, name, detail: { type: 'sub_agent', description: `Run ${name}`, log: '' } }),
+        phase: 'complete',
+      });
+      assert.equal(result?.items[0]?.kind, 'dsh-tool', `${name} must not fall back to the host card`);
+    }
+  } finally {
+    applyTimelineStyle(TIMELINE_STYLE_DEFAULTS);
   }
 });
 
@@ -191,20 +229,23 @@ test('a real DSH subagent call goes from TimelineBuilder through the transformer
   assert.equal(toolItem.detail.type, 'sub_agent');
   assert.equal(toolItem.detail.description, '黄果短剧 API 漏洞发现');
 
-  const transformed = toolTransformer({ item: toolItem, phase: 'complete' });
-  assert.equal(transformed.items[0].kind, 'dsh-tool');
-  assert.equal(transformed.items[0].data.detail.type, 'sub_agent');
-  const look = toolLook(transformed.items[0].data);
-  assert.deepEqual(look, {
-    icon: 'Bot',
-    verb: 'timeline.tool.subagent',
-    target: '黄果短剧 API 漏洞发现',
-  });
+  applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, subagentCards: false });
+  try {
+    const transformed = toolTransformer({ item: toolItem, phase: 'complete' });
+    assert.equal(transformed.items[0].kind, 'dsh-tool');
+    assert.equal(transformed.items[0].data.detail.type, 'sub_agent');
+    const look = toolLook(transformed.items[0].data);
+    assert.deepEqual(look, {
+      icon: 'Bot',
+      verb: 'timeline.tool.subagent',
+      target: '黄果短剧 API 漏洞发现',
+    });
+  } finally {
+    applyTimelineStyle(TIMELINE_STYLE_DEFAULTS);
+  }
 });
 
 test('disabling the master toggle or leaving selected providers empty detaches transformers', () => {
-  const { applyTimelineStyle, getTimelineStyle } = require('../client/timeline-style.ts');
-  const { TIMELINE_STYLE_DEFAULTS } = require('../shared/settings.ts');
   const active = new Set();
   let disposedCount = 0;
   const cleanup = contributeTimeline({

@@ -60,6 +60,48 @@
       "tooLargeHard": "Image is above the 64 MB hard limit and cannot be previewed",
       "unreadable": "Could not read the image",
       "detail": "{{message}}"
+    },
+    "subagentCard": {
+      "statusRunning": "Running",
+      "statusCompleted": "Completed",
+      "statusFailed": "Failed",
+      "statusCanceled": "Canceled",
+      "starting": "Starting…",
+      "working": "Working…",
+      "tools_one": "{{count}} tool",
+      "tools_other": "{{count}} tools",
+      "expand": "Details",
+      "collapse": "Hide",
+      "open": "Open panel ›",
+      "openInSession": "Open in native session ›",
+      "renderFailed": "This sub-agent card could not be rendered."
+    },
+    "subagentPanel": {
+      "title": "Sub-agents",
+      "summary": "{{total}} total · {{running}} running",
+      "summaryIdle": "{{total}} total",
+      "filterAll": "All",
+      "filterRunning": "Running ({{count}})",
+      "filterFailed": "Failed ({{count}})",
+      "searchPlaceholder": "Search name or task…",
+      "noMatches": "No matching sub-agents",
+      "emptySession": "No sub-agents in this session",
+      "pick": "Select a sub-agent to view details",
+      "back": "Back to list",
+      "nativeSession": "Native session ›",
+      "modelDefault": "Default model",
+      "effortDefault": "Default thinking",
+      "effortOff": "Thinking off",
+      "effortLow": "Low",
+      "effortMedium": "Medium",
+      "effortHigh": "High",
+      "effortMax": "Max",
+      "effortXhigh": "XHigh",
+      "roleUser": "Task",
+      "roleAssistant": "Reply",
+      "emptyChat": "No conversation yet.",
+      "starting": "Thinking and working on the task…",
+      "renderFailed": "The sub-agents panel could not be rendered."
     }
   },
   "streamStats": {
@@ -103,6 +145,12 @@
     "enabled": {
       "label": "Timeline optimization",
       "hint": "Master switch for compact reasoning, tool, and task rows. Turning it off detaches the transformers and restores Paseo's native rows.",
+      "on": "On",
+      "off": "Off"
+    },
+    "subagentCards": {
+      "label": "Rich sub-agent cards",
+      "hint": "Render DSH sub-agent launches as expandable rich cards with live activity and a shortcut to the native sub-agent session. Independent of the timeline optimization switch above; turning it off restores standard or compact tool rows.",
       "on": "On",
       "off": "Off"
     },
