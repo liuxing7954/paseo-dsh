@@ -1126,18 +1126,34 @@ test('user bubble renders 22x22 compact image chips with ext tags, retry, and fu
     lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
     assert.ok(collectTextValues(lbTree).includes('2 / 2'), 'next switches to second image');
 
-    // Zoom toggle -> enlarged scrollable area + Minimize2 icon; toggle again -> back to contain.
-    findOneByTestID(lbTree, 'chat-bubble-lightbox-zoom').props.onPress();
+    // Zoom toggle -> 2.5x hardware transform + Minimize2 icon; toggle again -> back to 1x contain.
+    const zoomBtn = findOneByTestID(lbTree, 'chat-bubble-lightbox-zoom');
+    assert.equal(zoomBtn.props.hitSlop, 12);
+    zoomBtn.props.onPress();
     lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
-    assert.equal(collectElementsByType(lbTree, RNScrollView).length, 1, 'zoomed mode uses ScrollView');
+    assert.equal(collectElementsByType(lbTree, RNScrollView).length, 0, 'lightbox no longer uses ScrollView zoom');
     assert.ok(collectIconNames(lbTree).includes('Minimize2'));
+    const zoomTransform = findOneByTestID(lbTree, 'chat-bubble-lightbox-transform').props.style.transform;
+    assert.deepEqual(zoomTransform, [{ translateX: 0 }, { translateY: 0 }, { scale: 2.5 }]);
     lbImages = collectElementsByType(lbTree, RNImage).filter((el) => el.props.testID === 'chat-bubble-lightbox-image');
-    assert.equal(lbImages[0].props.style.width, 1600, 'zoomed image renders at 2x viewport width');
+    assert.equal(lbImages[0].props.style.width, 800, 'image keeps contain viewport size inside transform wrapper');
 
     findOneByTestID(lbTree, 'chat-bubble-lightbox-zoom').props.onPress();
     lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
-    assert.equal(collectElementsByType(lbTree, RNScrollView).length, 0, 'reset zoom returns to fit-screen image');
+    assert.deepEqual(
+      findOneByTestID(lbTree, 'chat-bubble-lightbox-transform').props.style.transform,
+      [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }],
+      'reset zoom returns to fit-screen transform',
+    );
     assert.ok(collectIconNames(lbTree).includes('ZoomIn'));
+
+    // Top bar sits below the status bar with 40x40 touch targets.
+    const closeBtn = findOneByTestID(lbTree, 'chat-bubble-lightbox-close');
+    assert.equal(closeBtn.props.hitSlop, 12);
+    const closeFlat = flattenStyle(closeBtn.props.style({ pressed: false }));
+    assert.equal(closeFlat.width, 40);
+    assert.equal(closeFlat.height, 40);
+    assert.equal(closeFlat.borderRadius, 20);
 
     findOneByTestID(lbTree, 'chat-bubble-lightbox-prev').props.onPress();
     lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
@@ -1846,5 +1862,150 @@ test('bubble media summary chip folds 2+ attachments with stacked previews, left
     }
     fresh.resetChatBubbleImageCache();
     cleanup();
+  }
+});
+
+test('lightbox pinch and 2D pan math clamps scale to [1,5] and offset to viewport bounds', () => {
+  const {
+    clampLightboxScale,
+    clampLightboxOffset,
+    computePinchTransform,
+    computeLightboxPanTransform,
+    getPinchDistance,
+    getPinchMidpoint,
+  } = loadRenderableBubble().__images;
+
+  assert.equal(clampLightboxScale(0.4), 1);
+  assert.equal(clampLightboxScale(8), 5);
+  assert.equal(clampLightboxScale(2.2), 2.2);
+
+  assert.equal(getPinchDistance({ x: 0, y: 0 }, { x: 3, y: 4 }), 5);
+  assert.deepEqual(getPinchMidpoint({ x: 10, y: 20 }, { x: 30, y: 60 }), { x: 20, y: 40 });
+
+  // Pinch distance doubles + midpoint shifts diagonally -> scale doubles and x/y follow midpoint.
+  const pinched = computePinchTransform(
+    { scale: 1, x: 0, y: 0 },
+    100,
+    { x: 100, y: 100 },
+    200,
+    { x: 140, y: 70 },
+    400,
+    800,
+  );
+  assert.equal(pinched.scale, 2);
+  assert.equal(pinched.x, 40);
+  assert.equal(pinched.y, -30);
+
+  // Pinch beyond max scale 5 still clamps to 5.
+  const maxed = computePinchTransform(
+    { scale: 3, x: 0, y: 0 },
+    100,
+    { x: 0, y: 0 },
+    400,
+    { x: 0, y: 0 },
+    400,
+    800,
+  );
+  assert.equal(maxed.scale, 5);
+
+  // Diagonal pan updates both axes simultaneously and clamps each independently.
+  const panned = computeLightboxPanTransform({ scale: 2, x: 0, y: 0 }, 999, -999, 400, 800);
+  assert.deepEqual(panned, { scale: 2, x: 200, y: -400 });
+  const pannedNeg = computeLightboxPanTransform({ scale: 3, x: 0, y: 0 }, -999, 999, 400, 800);
+  assert.deepEqual(pannedNeg, { scale: 3, x: -400, y: 800 });
+
+  // At scale 1 offsets always snap back to 0 (no drift).
+  assert.deepEqual(clampLightboxOffset({ x: 120, y: -80 }, 1, 400, 800), { x: 0, y: 0 });
+});
+
+test('lightbox stage responders support pinch, diagonal pan, smooth finger lift and double-tap', async () => {
+  const fresh = loadRenderableBubble();
+  const { ChatBubbleImageLightbox } = fresh.__images;
+  const theme = { colors: new Proxy({}, { get: () => '#000' }) };
+  const harness = createHookHarness();
+  const props = {
+    open: true,
+    agentId: 'gesture-agent',
+    images: [metaImg('g1')],
+    initialIndex: 0,
+    theme,
+    onClose: () => {},
+  };
+  const readTransform = (tree) =>
+    findOneByTestID(tree, 'chat-bubble-lightbox-transform').props.style.transform;
+  const touchEvent = (pts) => ({
+    nativeEvent: { touches: pts.map(([x, y]) => ({ pageX: x, pageY: y })) },
+  });
+
+  try {
+    fresh.resetChatBubbleImageCache();
+    const store = fresh.__images.getChatBubbleImageStore();
+    store.ensureImageData('gesture-agent', 'g1', async () => ({ ok: true, dataUrl: 'data:image/png;base64,G1' }));
+    await settleImages();
+
+    let tree = harness.render(ChatBubbleImageLightbox, props);
+    const stage = findOneByTestID(tree, 'chat-bubble-lightbox-stage');
+    assert.equal(typeof stage.props.onResponderGrant, 'function');
+    assert.equal(typeof stage.props.onResponderMove, 'function');
+    assert.equal(typeof stage.props.onResponderRelease, 'function');
+
+    // Pinch out from distance 100 to 200 -> scale 2, midpoint shifts (+100, +20).
+    stage.props.onResponderGrant(touchEvent([[100, 100], [200, 100]]));
+    stage.props.onResponderMove(touchEvent([[150, 120], [350, 120]]));
+    tree = harness.render(ChatBubbleImageLightbox, props);
+    let t = readTransform(tree);
+    assert.equal(t[2].scale, 2);
+    assert.equal(t[0].translateX, 100);
+    assert.equal(t[1].translateY, 20);
+
+    // Lift one finger -> remaining finger becomes new baseline without position jump.
+    const stage2 = findOneByTestID(tree, 'chat-bubble-lightbox-stage');
+    stage2.props.onResponderRelease(touchEvent([[250, 120]]));
+    tree = harness.render(ChatBubbleImageLightbox, props);
+    assert.deepEqual(readTransform(tree), t);
+
+    // Drag remaining finger diagonally far past bounds -> clamped on both axes (800x600 viewport at scale 2: maxX=400, maxY=300).
+    stage2.props.onResponderMove(touchEvent([[250 + 2000, 120 - 3000]]));
+    tree = harness.render(ChatBubbleImageLightbox, props);
+    t = readTransform(tree);
+    assert.deepEqual(t, [{ translateX: 400 }, { translateY: -300 }, { scale: 2 }]);
+
+    // Top-bar zoom resets to {1,0,0} when scale > 1.01.
+    findOneByTestID(tree, 'chat-bubble-lightbox-zoom').props.onPress();
+    tree = harness.render(ChatBubbleImageLightbox, props);
+    assert.deepEqual(readTransform(tree), [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }]);
+
+    // Double-tap toggles scale 1 -> 2.5 -> 1. Use two quick taps spaced by real Date.now mock.
+    const realNow = Date.now;
+    let clock = 10_000;
+    Date.now = () => clock;
+    try {
+      const s = findOneByTestID(tree, 'chat-bubble-lightbox-stage');
+      s.props.onResponderGrant(touchEvent([[200, 200]]));
+      clock += 50;
+      s.props.onResponderRelease({ nativeEvent: { touches: [] } });
+      clock += 150;
+      s.props.onResponderGrant(touchEvent([[200, 200]]));
+      clock += 50;
+      s.props.onResponderRelease({ nativeEvent: { touches: [] } });
+      tree = harness.render(ChatBubbleImageLightbox, props);
+      assert.deepEqual(readTransform(tree), [{ translateX: 0 }, { translateY: 0 }, { scale: 2.5 }]);
+
+      clock += 150;
+      s.props.onResponderGrant(touchEvent([[200, 200]]));
+      clock += 50;
+      s.props.onResponderRelease({ nativeEvent: { touches: [] } });
+      clock += 150;
+      s.props.onResponderGrant(touchEvent([[200, 200]]));
+      clock += 50;
+      s.props.onResponderRelease({ nativeEvent: { touches: [] } });
+      tree = harness.render(ChatBubbleImageLightbox, props);
+      assert.deepEqual(readTransform(tree), [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }]);
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    harness.unmount();
+    fresh.resetChatBubbleImageCache();
   }
 });

@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { copyText, Icon } from "@getpaseo/plugin/client/react-native";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Image,
   Modal,
@@ -1341,6 +1341,116 @@ export function ChatBubbleFilePreviewModal({
   );
 }
 
+export const LIGHTBOX_MIN_SCALE = 1;
+export const LIGHTBOX_MAX_SCALE = 5;
+export const LIGHTBOX_DOUBLE_TAP_SCALE = 2.5;
+export const LIGHTBOX_DOUBLE_TAP_INTERVAL_MS = 280;
+
+export type LightboxTransform = { scale: number; x: number; y: number };
+export type LightboxPoint = { x: number; y: number };
+
+export const INITIAL_LIGHTBOX_TRANSFORM: LightboxTransform = { scale: 1, x: 0, y: 0 };
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(Math.max(value, min), max);
+}
+
+export function clampLightboxScale(scale: number): number {
+  return clampNumber(scale, LIGHTBOX_MIN_SCALE, LIGHTBOX_MAX_SCALE);
+}
+
+export function clampLightboxOffset(
+  offset: { x: number; y: number },
+  scale: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { x: number; y: number } {
+  const safeScale = Number.isFinite(scale) ? scale : 1;
+  const maxX = Math.max(0, (Math.max(0, viewportWidth) * (safeScale - 1)) / 2);
+  const maxY = Math.max(0, (Math.max(0, viewportHeight) * (safeScale - 1)) / 2);
+  const rawX = Number.isFinite(offset.x) ? offset.x : 0;
+  const rawY = Number.isFinite(offset.y) ? offset.y : 0;
+  return {
+    x: clampNumber(rawX, -maxX, maxX) + 0 || 0,
+    y: clampNumber(rawY, -maxY, maxY) + 0 || 0,
+  };
+}
+
+export function getPinchDistance(a: LightboxPoint, b: LightboxPoint): number {
+  return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+export function getPinchMidpoint(a: LightboxPoint, b: LightboxPoint): LightboxPoint {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+export function computePinchTransform(
+  base: LightboxTransform,
+  startDistance: number,
+  startMidpoint: LightboxPoint,
+  currentDistance: number,
+  currentMidpoint: LightboxPoint,
+  viewportWidth: number,
+  viewportHeight: number,
+): LightboxTransform {
+  const ratio = startDistance > 0 && Number.isFinite(currentDistance) ? currentDistance / startDistance : 1;
+  const scale = clampLightboxScale(base.scale * ratio);
+  const offset = clampLightboxOffset(
+    {
+      x: base.x + (currentMidpoint.x - startMidpoint.x),
+      y: base.y + (currentMidpoint.y - startMidpoint.y),
+    },
+    scale,
+    viewportWidth,
+    viewportHeight,
+  );
+  return { scale, x: offset.x, y: offset.y };
+}
+
+export function computeLightboxPanTransform(
+  base: LightboxTransform,
+  dx: number,
+  dy: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): LightboxTransform {
+  const offset = clampLightboxOffset(
+    { x: base.x + dx, y: base.y + dy },
+    base.scale,
+    viewportWidth,
+    viewportHeight,
+  );
+  return { scale: base.scale, x: offset.x, y: offset.y };
+}
+
+function readResponderTouches(event: unknown): LightboxPoint[] {
+  const nativeEvent = (event as { nativeEvent?: { touches?: unknown; pageX?: unknown; pageY?: unknown; locationX?: unknown; locationY?: unknown } })?.nativeEvent;
+  const rawTouches = Array.isArray(nativeEvent?.touches) ? nativeEvent.touches : [];
+  const toPoint = (raw: unknown): LightboxPoint => {
+    const t = raw as { pageX?: number; locationX?: number; pageY?: number; locationY?: number } | null | undefined;
+    return {
+      x: typeof t?.pageX === "number" ? t.pageX : typeof t?.locationX === "number" ? t.locationX : 0,
+      y: typeof t?.pageY === "number" ? t.pageY : typeof t?.locationY === "number" ? t.locationY : 0,
+    };
+  };
+  if (rawTouches.length > 0) return rawTouches.map(toPoint);
+  if (nativeEvent && typeof nativeEvent.pageX === "number") return [toPoint(nativeEvent)];
+  return [];
+}
+
+type LightboxGestureTracker = {
+  mode: "none" | "tap" | "pan" | "pinch";
+  base: LightboxTransform;
+  startDistance: number;
+  startMidpoint: LightboxPoint;
+  panStart: LightboxPoint;
+  touchStartTime: number;
+  lastTapTime: number;
+  moved: boolean;
+  hadPinch: boolean;
+};
+
 export function ChatBubbleImageLightbox({
   open = true,
   agentId,
@@ -1375,25 +1485,47 @@ export function ChatBubbleImageLightbox({
   );
 
   const [index, setIndex] = useState(() => clampIndex(initialIndex));
-  const [zoomed, setZoomed] = useState(false);
+  const [transform, setTransform] = useState<LightboxTransform>(INITIAL_LIGHTBOX_TRANSFORM);
   const [imageError, setImageError] = useState(false);
+  const transformRef = useRef<LightboxTransform>(transform);
+  transformRef.current = transform;
+  const gestureRef = useRef<LightboxGestureTracker>({
+    mode: "none",
+    base: INITIAL_LIGHTBOX_TRANSFORM,
+    startDistance: 0,
+    startMidpoint: { x: 0, y: 0 },
+    panStart: { x: 0, y: 0 },
+    touchStartTime: 0,
+    lastTapTime: 0,
+    moved: false,
+    hadPinch: false,
+  });
+
+  const applyTransform = useCallback((next: LightboxTransform) => {
+    transformRef.current = next;
+    setTransform(next);
+  }, []);
+
+  const resetTransform = useCallback(() => {
+    applyTransform(INITIAL_LIGHTBOX_TRANSFORM);
+  }, [applyTransform]);
 
   useEffect(() => {
     if (open) {
       setIndex(clampIndex(initialIndex));
-      setZoomed(false);
+      resetTransform();
       setImageError(false);
     }
-  }, [open, initialIndex, clampIndex]);
+  }, [open, initialIndex, clampIndex, resetTransform]);
 
   const step = useCallback(
     (delta: number) => {
       if (imagesLength === 0) return;
-      setZoomed(false);
+      resetTransform();
       setImageError(false);
       setIndex((current) => (current + delta + imagesLength) % imagesLength);
     },
-    [imagesLength],
+    [imagesLength, resetTransform],
   );
 
   const goPrev = useCallback(() => step(-1), [step]);
@@ -1458,6 +1590,117 @@ export function ChatBubbleImageLightbox({
   const closeLabel = t("timeline.chatBubble.closeImage");
   const hasMultiple = images.length > 1;
   const isReady = currentImageState.status === "ready" && !imageError;
+  const zoomed = transform.scale > 1.01;
+
+  const beginPinch = (points: LightboxPoint[]) => {
+    const g = gestureRef.current;
+    const a = points[0] ?? { x: 0, y: 0 };
+    const b = points[1] ?? a;
+    g.mode = "pinch";
+    g.base = transformRef.current;
+    g.startDistance = Math.max(1, getPinchDistance(a, b));
+    g.startMidpoint = getPinchMidpoint(a, b);
+    g.moved = true;
+    g.hadPinch = true;
+  };
+
+  const beginSingleTouch = (point: LightboxPoint, hadPinch: boolean) => {
+    const g = gestureRef.current;
+    g.mode = "tap";
+    g.base = transformRef.current;
+    g.panStart = point;
+    g.touchStartTime = Date.now();
+    g.moved = false;
+    g.hadPinch = hadPinch;
+  };
+
+  const handleStageResponderGrant = (event: unknown) => {
+    const points = readResponderTouches(event);
+    if (points.length >= 2) beginPinch(points);
+    else beginSingleTouch(points[0] ?? { x: 0, y: 0 }, false);
+  };
+
+  const handleStageResponderMove = (event: unknown) => {
+    const points = readResponderTouches(event);
+    const g = gestureRef.current;
+    if (points.length >= 2) {
+      const a = points[0]!;
+      const b = points[1]!;
+      const distance = Math.max(1, getPinchDistance(a, b));
+      const midpoint = getPinchMidpoint(a, b);
+      if (g.mode !== "pinch") {
+        beginPinch(points);
+        return;
+      }
+      const next = computePinchTransform(
+        g.base,
+        g.startDistance,
+        g.startMidpoint,
+        distance,
+        midpoint,
+        viewportWidth,
+        viewportHeight,
+      );
+      applyTransform(next);
+      return;
+    }
+    const point = points[0];
+    if (!point) return;
+    if (g.mode === "pinch") {
+      // 双指松开一根变单指：以剩余手指位置重置基准，画面不跳变。
+      beginSingleTouch(point, true);
+      g.mode = transformRef.current.scale > 1.01 ? "pan" : "tap";
+      return;
+    }
+    if (g.mode === "none") return;
+    const dx = point.x - g.panStart.x;
+    const dy = point.y - g.panStart.y;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) g.moved = true;
+    if (g.moved && transformRef.current.scale > 1.01) {
+      g.mode = "pan";
+      applyTransform(
+        computeLightboxPanTransform(g.base, dx, dy, viewportWidth, viewportHeight),
+      );
+    }
+  };
+
+  const handleStageResponderRelease = (event: unknown) => {
+    const points = readResponderTouches(event);
+    const g = gestureRef.current;
+    if (points.length >= 2) {
+      beginPinch(points);
+      return;
+    }
+    if (points.length === 1) {
+      const wasPinch = g.hadPinch || g.mode === "pinch";
+      beginSingleTouch(points[0]!, wasPinch);
+      if (wasPinch && transformRef.current.scale > 1.01) g.mode = "pan";
+      return;
+    }
+    const now = Date.now();
+    if (!g.moved && !g.hadPinch && now - g.touchStartTime <= LIGHTBOX_DOUBLE_TAP_INTERVAL_MS) {
+      if (g.lastTapTime > 0 && now - g.lastTapTime <= LIGHTBOX_DOUBLE_TAP_INTERVAL_MS) {
+        g.lastTapTime = 0;
+        if (transformRef.current.scale > 1.01) {
+          resetTransform();
+        } else {
+          applyTransform({ scale: LIGHTBOX_DOUBLE_TAP_SCALE, x: 0, y: 0 });
+        }
+      } else {
+        g.lastTapTime = now;
+      }
+    }
+    g.mode = "none";
+    g.hadPinch = false;
+    g.moved = false;
+  };
+
+  const handleStageResponderTerminate = () => {
+    const g = gestureRef.current;
+    g.mode = "none";
+    g.hadPinch = false;
+    g.moved = false;
+  };
 
   return (
     <Modal
@@ -1478,7 +1721,17 @@ export function ChatBubbleImageLightbox({
           style={styles.lightboxBackdrop}
         />
 
-        <View style={styles.lightboxStage} pointerEvents="box-none">
+        <View
+          testID="chat-bubble-lightbox-stage"
+          style={styles.lightboxStage}
+          pointerEvents="auto"
+          onStartShouldSetResponder={() => true}
+          onMoveShouldSetResponder={() => true}
+          onResponderGrant={handleStageResponderGrant}
+          onResponderMove={handleStageResponderMove}
+          onResponderRelease={handleStageResponderRelease}
+          onResponderTerminate={handleStageResponderTerminate}
+        >
           {currentImageState.status === "loading" || currentImageState.status === "idle" ? (
             <View style={styles.lightboxPlaceholder}>
               <Icon name="Image" size={40} color="rgba(255, 255, 255, 0.72)" />
@@ -1502,34 +1755,19 @@ export function ChatBubbleImageLightbox({
                 </Text>
               </Pressable>
             </View>
-          ) : zoomed ? (
-            <ScrollView
-              style={{ width: viewportWidth, height: viewportHeight }}
-              contentContainerStyle={[
-                styles.zoomedScrollContent,
-                { width: viewportWidth * 2, height: viewportHeight * 2 },
-              ]}
-              maximumZoomScale={3}
-              minimumZoomScale={1}
-              showsHorizontalScrollIndicator={false}
-              showsVerticalScrollIndicator={false}
+          ) : (
+            <View
+              testID="chat-bubble-lightbox-transform"
+              style={{ transform: [{ translateX: transform.x }, { translateY: transform.y }, { scale: transform.scale }] }}
             >
               <Image
                 testID="chat-bubble-lightbox-image"
                 source={{ uri: currentImageState.dataUrl }}
                 resizeMode="contain"
                 onError={() => setImageError(true)}
-                style={{ width: viewportWidth * 2, height: viewportHeight * 2 }}
+                style={{ width: viewportWidth, height: viewportHeight }}
               />
-            </ScrollView>
-          ) : (
-            <Image
-              testID="chat-bubble-lightbox-image"
-              source={{ uri: currentImageState.dataUrl }}
-              resizeMode="contain"
-              onError={() => setImageError(true)}
-              style={{ width: viewportWidth, height: viewportHeight }}
-            />
+            </View>
           )}
         </View>
 
@@ -1547,7 +1785,11 @@ export function ChatBubbleImageLightbox({
               accessibilityRole="button"
               accessibilityLabel={t(zoomed ? "timeline.chatBubble.zoomReset" : "timeline.chatBubble.zoomIn")}
               testID="chat-bubble-lightbox-zoom"
-              onPress={() => setZoomed((value) => !value)}
+              hitSlop={12}
+              onPress={() => {
+                if (transformRef.current.scale > 1.01) resetTransform();
+                else applyTransform({ scale: LIGHTBOX_DOUBLE_TAP_SCALE, x: 0, y: 0 });
+              }}
               style={({ pressed }: { pressed: boolean }) => [
                 styles.iconButton,
                 { opacity: pressed ? 0.6 : 1 },
@@ -1559,6 +1801,7 @@ export function ChatBubbleImageLightbox({
               accessibilityRole="button"
               accessibilityLabel={closeLabel}
               testID="chat-bubble-lightbox-close"
+              hitSlop={12}
               onPress={onClose}
               style={({ pressed }: { pressed: boolean }) => [
                 styles.iconButton,
@@ -1824,17 +2067,13 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
   },
-  zoomedScrollContent: {
-    alignItems: "center",
-    justifyContent: "center",
-  },
   lightboxTopBar: {
     position: "absolute",
     top: 0,
     left: 0,
     right: 0,
-    paddingTop: 48,
-    paddingHorizontal: 16,
+    paddingTop: Platform.OS === "ios" ? 58 : Platform.OS === "android" ? 50 : 20,
+    paddingHorizontal: 18,
     paddingBottom: 12,
     flexDirection: "row",
     alignItems: "center",
@@ -1862,9 +2101,9 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   iconButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     backgroundColor: "rgba(0, 0, 0, 0.45)",
     alignItems: "center",
     justifyContent: "center",
