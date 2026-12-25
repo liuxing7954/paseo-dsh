@@ -17,15 +17,28 @@ export type BubbleSegment =
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})\s*([A-Za-z0-9_-]*)/;
 
-/** Cheap pre-check: returns false for messages without any ui/app fence so normal replies skip splitting. */
+/**
+ * Cheap pre-check: returns false for messages without any ui/app fence so normal
+ * replies skip splitting.
+ *
+ * Must agree with `segmentBubbleMessage` (and with genui's own `findFences`,
+ * which lower-cases the captured info string): case-insensitive so a ```UI /
+ * ```App fence still routes to genui, and tolerant of CRLF / CR line endings so
+ * a Windows-fenced block is detected. The `(?![A-Za-z0-9_-])` guard keeps the
+ * language token exact — "```uix" is not a ui fence — while still allowing a
+ * trailing title ("```ui chart") or a `\r`, exactly like genui.
+ */
 export function hasUiFence(text: string): boolean {
   if (typeof text !== "string") return false;
-  return /^ {0,3}(?:`{3,}|~{3,})\s*(?:ui|app)\s*$/m.test(text);
+  return /^ {0,3}(?:`{3,}|~{3,})[ \t]*(?:ui|app)(?![A-Za-z0-9_-])/im.test(text);
 }
 
 export function segmentBubbleMessage(text: string): BubbleSegment[] {
-  if (!hasUiFence(text)) return [{ kind: "text", text }];
-  const lines = text.split("\n");
+  // Normalize CRLF / lone CR up front so fence bodies and prose come out clean
+  // (genui splits on "\n" too; stripping "\r" only makes the hand-off tidier).
+  const source = typeof text === "string" ? text.replace(/\r\n?/g, "\n") : text;
+  if (!hasUiFence(source)) return [{ kind: "text", text: source }];
+  const lines = source.split("\n");
   const segments: BubbleSegment[] = [];
   let cursor = 0;
   let fenceIndex = 0;
@@ -69,5 +82,5 @@ export function segmentBubbleMessage(text: string): BubbleSegment[] {
     if (tail !== "") segments.push({ kind: "text", text: tail });
   }
 
-  return segments.length > 0 ? segments : [{ kind: "text", text }];
+  return segments.length > 0 ? segments : [{ kind: "text", text: source }];
 }

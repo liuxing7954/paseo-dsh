@@ -162,3 +162,44 @@ test('segmentBubbleMessage splits prose and ui/app fences for inline genui rende
     { kind: 'block', language: 'ui', code: 'Card("A"', complete: false, fenceIndex: 0 },
   ]);
 });
+
+test('hasUiFence / segmentBubbleMessage are case-insensitive and CRLF-tolerant (genui parity)', () => {
+  // Upper-case / mixed-case fence info strings route to genui, matching the fact
+  // that segmentBubbleMessage lower-cases the captured language (and genui does too).
+  assert.equal(hasUiFence('```UI\nCard("A")\n```'), true);
+  assert.equal(hasUiFence('```App\n<html></html>\n```'), true);
+  assert.equal(hasUiFence('```Ui\nCard("A")\n```'), true);
+  // A trailing title after the language is still a ui fence (genui captures the token).
+  assert.equal(hasUiFence('```ui chart\nCard("A")\n```'), true);
+  // A longer token that merely starts with ui/app is NOT a fence.
+  assert.equal(hasUiFence('```uix\nnope\n```'), false);
+  assert.equal(hasUiFence('```application\nnope\n```'), false);
+  // Plain code fences and prose stay negative.
+  assert.equal(hasUiFence('```ts\nconst x=1;\n```'), false);
+  assert.equal(hasUiFence('no fences here'), false);
+
+  const upper = segmentBubbleMessage('前文\n```UI\nCard("A")\n```\n后文');
+  assert.deepEqual(upper.map((s) => s.kind), ['text', 'block', 'text']);
+  assert.equal(upper[1].language, 'ui');
+  assert.equal(upper[1].code, 'Card("A")');
+  assert.equal(upper[1].complete, true);
+
+  // CRLF: the block body and prose come out normalized (no stray \r), fence closes.
+  const crlf = ['总结：', '```ui', 'Card("A")', '```', '末尾'].join('\r\n');
+  assert.equal(hasUiFence(crlf), true);
+  const csegs = segmentBubbleMessage(crlf);
+  assert.deepEqual(csegs.map((s) => s.kind), ['text', 'block', 'text']);
+  assert.equal(csegs[1].language, 'ui');
+  assert.equal(csegs[1].code, 'Card("A")', 'CRLF must not leak \\r into the code body');
+  assert.equal(csegs[1].complete, true);
+  assert.equal(csegs[0].text, '总结：');
+  assert.equal(csegs[2].text, '末尾');
+
+  // CRLF + unclosed streaming fence still yields a partial block.
+  const crlfPartial = ['开头', '```app', '<html>'].join('\r\n');
+  const cpsegs = segmentBubbleMessage(crlfPartial);
+  assert.deepEqual(cpsegs, [
+    { kind: 'text', text: '开头' },
+    { kind: 'block', language: 'app', code: '<html>', complete: false, fenceIndex: 0 },
+  ]);
+});

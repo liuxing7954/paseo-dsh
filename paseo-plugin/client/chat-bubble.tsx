@@ -15,7 +15,7 @@ import {
   subscribeTimelineStyle,
 } from "./timeline-style";
 import { hasUiFence, segmentBubbleMessage } from "./chat-bubble-segments";
-import { GenuiBubbleBlock } from "./chat-bubble-genui";
+import { captureHostBridge, GenuiBubbleBlock } from "./chat-bubble-genui";
 
 /**
  * Experimental main-chat bubble rows: draw the main conversation's user
@@ -80,7 +80,10 @@ function ChatBubbleRowInner({
   }, [data.text, t, toast]);
 
   return (
-    <View style={[styles.wrap, { marginTop: spacing.rowMarginY, marginBottom: spacing.toolRowPaddingY }]}>
+    <View
+      ref={captureHostBridge}
+      style={[styles.wrap, { marginTop: spacing.rowMarginY, marginBottom: spacing.toolRowPaddingY }]}
+    >
       <View
         style={[
           styles.column,
@@ -136,7 +139,7 @@ function ChatBubbleRowInner({
                     <GenuiBubbleBlock
                       segment={segment}
                       agentId={agentId}
-                      serverId={host.id}
+                      host={host}
                       {...(data.messageId ? { messageId: data.messageId } : {})}
                       theme={theme}
                       layout={layout}
@@ -348,10 +351,12 @@ const styles = StyleSheet.create({
     gap: 8,
     width: "100%",
     alignSelf: "stretch",
+    minWidth: 0,
   },
   genuiBlock: {
     width: "100%",
     alignSelf: "stretch",
+    minWidth: 0,
   },
   attachments: {
     marginTop: 6,
