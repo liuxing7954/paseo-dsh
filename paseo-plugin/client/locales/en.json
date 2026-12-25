@@ -77,6 +77,7 @@
       "renderFailed": "This sub-agent card could not be rendered."
     },
     "chatBubble": {
+      "roleUser": "Task",
       "roleAssistant": "Reply"
     },
     "subagentPanel": {
@@ -159,7 +160,7 @@
     },
     "chatBubbles": {
       "label": "Main-chat assistant bubbles (experimental)",
-      "hint": "Experimental: render assistant replies in the main chat as left-aligned bubbles matching the sub-agent panel, with a copy action. User messages keep Paseo's native bubble. Independent of the timeline optimization master switch above (does not touch tool or thinking rows), so it works alongside Vividly. Turn off to restore native assistant text immediately.",
+      "hint": "Experimental: render assistant replies in the main chat as left-aligned bubbles matching the sub-agent panel, with a copy action. User prompts also become right-aligned Task bubbles. Independent of the timeline optimization master switch above (does not touch tool or thinking rows), so it works alongside Vividly. Turn off to restore native rows immediately (including native user rewind).",
       "on": "On",
       "off": "Off"
     },

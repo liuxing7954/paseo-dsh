@@ -61,45 +61,58 @@ test('dsh-chat-bubble renders assistant replies as bubbles and is gated only by 
     assert.equal(renderers.length, 1);
     assert.equal(renderers[0].kind, CHAT_BUBBLE_RENDERER_KIND);
     assert.equal(renderers[0].version, CHAT_BUBBLE_RENDERER_VERSION);
-    assert.equal(active.has('dsh-chat-bubble'), true);
+    assert.equal(active.has('dsh-chat-bubble-assistant'), true);
+    assert.equal(active.has('dsh-chat-bubble-user'), true);
     assert.equal(sameTimelineStyle(TIMELINE_STYLE_DEFAULTS, { ...TIMELINE_STYLE_DEFAULTS }), true);
     assert.equal(
       sameTimelineStyle(TIMELINE_STYLE_DEFAULTS, { ...TIMELINE_STYLE_DEFAULTS, chatBubbles: false }),
       false,
     );
 
-    const transform = active.get('dsh-chat-bubble');
+    const assistantTransform = active.get('dsh-chat-bubble-assistant');
+    const userTransform = active.get('dsh-chat-bubble-user');
     const assistant = { type: 'assistant_message', text: 'Hello **world**', messageId: 'm1' };
-    const complete = transform({ item: assistant, phase: 'complete' });
+    const complete = assistantTransform({ item: assistant, phase: 'complete' });
     assert.equal(complete.items.length, 1);
     assert.equal(complete.items[0].type, 'plugin');
     assert.equal(complete.items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
-    assert.deepEqual(complete.items[0].data, { text: 'Hello **world**', phase: 'complete' });
+    assert.deepEqual(complete.items[0].data, { role: 'assistant', text: 'Hello **world**', phase: 'complete' });
     assert.equal(chatBubbleSchema.safeParse(complete.items[0].data).success, true);
 
-    // Empty/whitespace assistant snapshots and user messages stay native.
-    assert.equal(transform({ item: { ...assistant, text: '   ' }, phase: 'streaming' }), undefined);
-    assert.equal(transform({ item: { type: 'user_message', text: 'hi' }, phase: 'complete' }), undefined);
+    // Empty/whitespace snapshots stay native; each transformer only claims its own item type.
+    assert.equal(assistantTransform({ item: { ...assistant, text: '   ' }, phase: 'streaming' }), undefined);
+    assert.equal(assistantTransform({ item: { type: 'user_message', text: 'hi' }, phase: 'complete' }), undefined);
+    assert.equal(userTransform({ item: assistant, phase: 'complete' }), undefined);
+
+    // User prompts render as right-aligned role=user bubbles; attachments keep their filenames.
+    const userBubble = userTransform({
+      item: { type: 'user_message', text: '查一下天气', images: [{ fileName: 'photo.jpg' }] },
+      phase: 'complete',
+    });
+    assert.equal(userBubble.items[0].data.role, 'user');
+    assert.equal(userBubble.items[0].data.text, '查一下天气');
+    assert.deepEqual(userBubble.items[0].data.attachments, ['photo.jpg']);
 
     // Streaming snapshots update the bubble text and keep the phase.
-    const streaming = transform({ item: { ...assistant, text: 'Hel' }, phase: 'streaming' });
-    assert.deepEqual(streaming.items[0].data, { text: 'Hel', phase: 'streaming' });
+    const streaming = assistantTransform({ item: { ...assistant, text: 'Hel' }, phase: 'streaming' });
+    assert.deepEqual(streaming.items[0].data, { role: 'assistant', text: 'Hel', phase: 'streaming' });
 
-    // Turning chatBubbles off detaches the transformer and stops claiming replies.
-    const previous = transform;
+    // Turning chatBubbles off detaches both transformers and stops claiming rows.
     applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, chatBubbles: false });
-    assert.equal(active.has('dsh-chat-bubble'), false);
-    assert.equal(previous({ item: assistant, phase: 'complete' }), undefined);
+    assert.equal(active.has('dsh-chat-bubble-assistant'), false);
+    assert.equal(active.has('dsh-chat-bubble-user'), false);
 
     // Turning it back on re-attaches immediately.
     applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, chatBubbles: true });
-    assert.equal(active.has('dsh-chat-bubble'), true);
+    assert.equal(active.has('dsh-chat-bubble-assistant'), true);
+    assert.equal(active.has('dsh-chat-bubble-user'), true);
 
     // Independent of the timeline optimization master switch: bubbles stay active when tool/reasoning
     // rows are left to Vividly (enabled=false), just like rich sub-agent cards.
     applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, enabled: false, chatBubbles: true });
-    assert.equal(active.has('dsh-chat-bubble'), true);
-    assert.equal(active.get('dsh-chat-bubble')({ item: assistant, phase: 'complete' }).items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
+    assert.equal(active.has('dsh-chat-bubble-assistant'), true);
+    assert.equal(active.has('dsh-chat-bubble-user'), true);
+    assert.equal(active.get('dsh-chat-bubble-user')({ item: { type: 'user_message', text: '你好' }, phase: 'complete' }).items[0].data.role, 'user');
   } finally {
     applyTimelineStyle(TIMELINE_STYLE_DEFAULTS);
     cleanup();
