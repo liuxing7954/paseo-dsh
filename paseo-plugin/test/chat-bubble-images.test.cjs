@@ -9,6 +9,7 @@ const { DatabaseSync } = require('node:sqlite');
 const {
   chatBubbleAgentImagesRpc,
   chatBubbleImageDataRpc,
+  chatBubbleFilePreviewRpc,
 } = require('../shared/chat-bubble-images-api.ts');
 const { contributeChatBubbleImages } = require('../server/chat-bubble-images.ts');
 
@@ -92,6 +93,10 @@ function setupFixture(t, options = {}) {
     readImage: (agentId, imageId) => {
       const result = handlers.get(chatBubbleImageDataRpc.name)({ agentId, imageId });
       return chatBubbleImageDataRpc.output.parse(result);
+    },
+    previewFile: (agentId, attachmentId) => {
+      const result = handlers.get(chatBubbleFilePreviewRpc.name)({ agentId, attachmentId });
+      return chatBubbleFilePreviewRpc.output.parse(result);
     },
   };
 }
@@ -299,4 +304,267 @@ test('chatBubbleImageDataRpc refuses paths outside PASEO_HOME even when the DB r
     ),
     { ok: false, reason: 'read-failed' },
   );
+});
+
+test('chatBubbleAgentImagesRpc extracts uploaded_file non-image attachments and envelope.attachments without paths', (t) => {
+  const f = setupFixture(t);
+  const scope = f.insertScope('agent-1');
+  const docPath = path.join(f.dir, 'uploads', 'notes.md');
+  fs.writeFileSync(docPath, '# hello');
+
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    text: 'see attached',
+    messageId: 'msg-file',
+    attachments: [
+      { type: 'uploaded_file', id: 'file-1', fileName: 'notes.md', mimeType: 'text/markdown', size: 7, path: docPath },
+    ],
+  });
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    text: 'envelope attachment',
+    messageId: 'msg-env',
+  }, {
+    envelopeExtra: {
+      attachments: [
+        { type: 'uploaded_file', id: 'file-2', fileName: 'data.pdf', mimeType: 'application/pdf', size: 1234, path: path.join(f.dir, 'uploads', 'data.pdf') },
+      ],
+    },
+  });
+
+  const output = f.listImages('agent-1');
+  assert.equal(output.entries.length, 2);
+  assert.deepEqual(output.entries[0], {
+    messageId: 'msg-file',
+    text: 'see attached',
+    images: [],
+    attachments: [
+      { id: 'file-1', kind: 'uploaded_file', fileName: 'notes.md', mimeType: 'text/markdown', size: 7 },
+    ],
+  });
+  assert.equal('path' in output.entries[0].attachments[0], false);
+  assert.equal(output.entries[1].attachments[0].id, 'file-2');
+  assert.equal(output.entries[1].attachments[0].kind, 'uploaded_file');
+});
+
+test('chatBubbleAgentImagesRpc merges image uploaded_file attachments with dedupe and image-data RPC reads them', (t) => {
+  const f = setupFixture(t);
+  const scope = f.insertScope('agent-1');
+  const imagePath = f.writePng('att-photo.png');
+  const stat = fs.statSync(imagePath);
+
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    text: 'mixed',
+    attachments: [
+      { type: 'uploaded_file', id: 'img-shared', fileName: 'att-photo.png', mimeType: 'image/png', size: stat.size, path: imagePath },
+      { type: 'uploaded_file', id: 'img-role', fileName: 'custom.bin', role: 'image', mimeType: 'application/octet-stream', size: 4, path: imagePath },
+      { type: 'uploaded_file', id: 'file-doc', fileName: 'doc.txt', mimeType: 'text/plain', size: 12, path: imagePath },
+    ],
+    images: [{ id: 'img-shared', fileName: 'att-photo.png', mimeType: 'image/png', size: stat.size, path: imagePath }],
+  });
+
+  const output = f.listImages('agent-1');
+  assert.equal(output.entries.length, 1);
+  assert.deepEqual(output.entries[0].images.map((img) => img.id), ['img-shared', 'img-role']);
+  assert.deepEqual(output.entries[0].attachments.map((att) => att.id), ['file-doc']);
+
+  const imageResult = f.readImage('agent-1', 'img-shared');
+  assert.equal(imageResult.ok, true);
+  assert.equal(imageResult.dataUrl, `data:image/png;base64,${PNG_BYTES.toString('base64')}`);
+
+  // role: image attachment goes through images listing, and image-data MIME whitelist still rejects octet-stream.
+  assert.deepEqual(f.readImage('agent-1', 'img-role'), { ok: false, reason: 'invalid-mime' });
+});
+
+test('chatBubbleAgentImagesRpc extracts text and external attachments with readable metadata', (t) => {
+  const f = setupFixture(t);
+  const scope = f.insertScope('agent-1');
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    text: 'context',
+    attachments: [
+      { type: 'text', title: 'Pasted snippet', text: '你好 world' },
+      { type: 'text', content: 'abc', externalResource: { identifier: 'FILE.md' } },
+      { type: 'github_pr', number: 123, title: 'Fix login bug', url: 'https://github.com/o/r/pull/123', body: 'PR body', mimeType: 'application/github-pr' },
+      { type: 'github_issue', number: 7, title: 'Crash on start', url: 'https://github.com/o/r/issues/7', id: 'issue-7' },
+      { type: 'review', mode: 'uncommitted', cwd: '/repo', comments: [{ filePath: 'a.ts', lineNumber: 3, side: 'new', body: 'nit' }], mimeType: 'application/paseo-review' },
+    ],
+  }, { seqStart: 77 });
+
+  const output = f.listImages('agent-1');
+  assert.equal(output.entries.length, 1);
+  assert.equal(output.entries[0].images.length, 0);
+  const atts = output.entries[0].attachments;
+  assert.equal(atts.length, 5);
+  assert.deepEqual(atts[0], {
+    id: 'text:77:0',
+    kind: 'text',
+    fileName: 'Pasted snippet',
+    mimeType: 'text/plain',
+    size: Buffer.byteLength('你好 world', 'utf8'),
+  });
+  assert.equal(atts[1].id, 'text:77:1');
+  assert.equal(atts[1].fileName, 'FILE.md');
+  assert.equal(atts[2].kind, 'external');
+  assert.equal(atts[2].fileName, '#123 Fix login bug');
+  assert.equal(atts[3].id, 'issue-7');
+  assert.equal(atts[4].kind, 'external');
+});
+
+test('chatBubbleFilePreviewRpc previews text attachments and truncates past 128 KiB', (t) => {
+  const f = setupFixture(t);
+  const scope = f.insertScope('agent-1');
+  const longText = 'x'.repeat(140 * 1024);
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    attachments: [
+      { type: 'text', id: 'txt-1', title: 'short.txt', content: 'hello text' },
+      { type: 'text', id: 'txt-big', title: 'long.txt', text: longText },
+    ],
+  });
+
+  const small = f.previewFile('agent-1', 'txt-1');
+  assert.deepEqual(small, {
+    ok: true,
+    fileName: 'short.txt',
+    mimeType: 'text/plain',
+    size: 10,
+    isBinary: false,
+    content: 'hello text',
+    truncated: false,
+  });
+
+  const big = f.previewFile('agent-1', 'txt-big');
+  assert.equal(big.ok, true);
+  assert.equal(big.isBinary, false);
+  assert.equal(big.truncated, true);
+  assert.equal(big.size, Buffer.byteLength(longText, 'utf8'));
+  assert.equal(Buffer.byteLength(big.content, 'utf8'), 128 * 1024);
+
+  // Stable generated id also resolves when attachment has no id.
+  const listed = f.listImages('agent-1');
+  const generatedId = listed.entries[0].attachments[0].id;
+  assert.equal(generatedId, 'txt-1');
+});
+
+test('chatBubbleFilePreviewRpc previews external summaries and resolves generated text ids', (t) => {
+  const f = setupFixture(t);
+  const scope = f.insertScope('agent-1');
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    attachments: [
+      { type: 'text', content: 'no id content' },
+      { type: 'github_pr', number: 42, title: 'Add cache', url: 'https://example.test/pr/42', body: 'Details here' },
+    ],
+  }, { seqStart: 9 });
+
+  const listed = f.listImages('agent-1').entries[0].attachments;
+  const textPreview = f.previewFile('agent-1', listed[0].id);
+  assert.equal(textPreview.ok, true);
+  assert.equal(textPreview.content, 'no id content');
+
+  const extPreview = f.previewFile('agent-1', listed[1].id);
+  assert.equal(extPreview.ok, true);
+  assert.equal(extPreview.isBinary, false);
+  assert.equal(extPreview.fileName, '#42 Add cache');
+  assert.ok(extPreview.content.includes('Add cache'));
+  assert.ok(extPreview.content.includes('https://example.test/pr/42'));
+  assert.ok(extPreview.content.includes('Details here'));
+});
+
+test('chatBubbleFilePreviewRpc reads text files partially, truncates large files, and flags binary content', (t) => {
+  const f = setupFixture(t);
+  const scope = f.insertScope('agent-1');
+
+  const codePath = path.join(f.dir, 'uploads', 'main.ts');
+  fs.writeFileSync(codePath, 'const answer = 42;\n');
+
+  const bigTextPath = path.join(f.dir, 'uploads', 'big.log');
+  const bigContent = 'line abcdefghij\n'.repeat(12000); // ~180 KB
+  fs.writeFileSync(bigTextPath, bigContent);
+
+  const nulPath = path.join(f.dir, 'uploads', 'fake.txt');
+  const nulBuf = Buffer.alloc(8192, 0x61);
+  nulBuf[100] = 0;
+  fs.writeFileSync(nulPath, nulBuf);
+
+  const pdfPath = path.join(f.dir, 'uploads', 'report.pdf');
+  fs.writeFileSync(pdfPath, Buffer.from('%PDF-1.4\nfake pdf bytes'));
+
+  f.insertUserRow(scope, {
+    type: 'user_message',
+    attachments: [
+      { type: 'uploaded_file', id: 'f-code', fileName: 'main.ts', mimeType: 'text/typescript', size: 1, path: codePath },
+      { type: 'uploaded_file', id: 'f-big', fileName: 'big.log', mimeType: 'text/plain', size: 1, path: bigTextPath },
+      { type: 'uploaded_file', id: 'f-nul', fileName: 'fake.txt', mimeType: 'text/plain', size: 1, path: nulPath },
+      { type: 'uploaded_file', id: 'f-pdf', fileName: 'report.pdf', mimeType: 'application/pdf', size: 1, path: pdfPath },
+    ],
+  });
+
+  const codeRes = f.previewFile('agent-1', 'f-code');
+  assert.equal(codeRes.ok, true);
+  assert.equal(codeRes.isBinary, false);
+  assert.equal(codeRes.content, 'const answer = 42;\n');
+  assert.equal(codeRes.truncated, false);
+  assert.equal(codeRes.size, fs.statSync(codePath).size);
+
+  const bigRes = f.previewFile('agent-1', 'f-big');
+  assert.equal(bigRes.ok, true);
+  assert.equal(bigRes.isBinary, false);
+  assert.equal(bigRes.truncated, true);
+  assert.equal(Buffer.byteLength(bigRes.content, 'utf8'), 128 * 1024);
+  assert.equal(bigRes.size, fs.statSync(bigTextPath).size);
+
+  const nulRes = f.previewFile('agent-1', 'f-nul');
+  assert.equal(nulRes.ok, true);
+  assert.equal(nulRes.isBinary, true);
+  assert.equal(nulRes.content, undefined);
+
+  const pdfRes = f.previewFile('agent-1', 'f-pdf');
+  assert.deepEqual(pdfRes, {
+    ok: true,
+    fileName: 'report.pdf',
+    mimeType: 'application/pdf',
+    size: fs.statSync(pdfPath).size,
+    isBinary: true,
+  });
+});
+
+test('chatBubbleFilePreviewRpc rejects path escape, cross-agent reads, and missing ids', (t) => {
+  const f = setupFixture(t);
+  const scopeA = f.insertScope('agent-a');
+  const scopeB = f.insertScope('agent-b');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-bubble-preview-outside-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const outsideTxt = path.join(outside, 'secret.txt');
+  fs.writeFileSync(outsideTxt, 'TOP SECRET');
+
+  // Symlink inside PASEO_HOME pointing outside must also be rejected by realpath containment.
+  const symlinkPath = path.join(f.dir, 'uploads', 'link.txt');
+  fs.symlinkSync(outsideTxt, symlinkPath);
+
+  f.insertUserRow(scopeA, {
+    type: 'user_message',
+    attachments: [
+      { type: 'uploaded_file', id: 'esc-1', fileName: 'secret.txt', mimeType: 'text/plain', size: 10, path: outsideTxt },
+      { type: 'uploaded_file', id: 'esc-rel', fileName: 'secret.txt', mimeType: 'text/plain', size: 10, path: '../outside/secret.txt' },
+      { type: 'uploaded_file', id: 'esc-sym', fileName: 'link.txt', mimeType: 'text/plain', size: 10, path: symlinkPath },
+      { type: 'text', id: 'txt-a', content: 'private to agent-a' },
+    ],
+  });
+  f.insertUserRow(scopeB, {
+    type: 'user_message',
+    attachments: [{ type: 'text', id: 'txt-b', content: 'agent-b note' }],
+  });
+
+  assert.deepEqual(f.previewFile('agent-a', 'esc-1'), { ok: false, reason: 'read-failed' });
+  assert.deepEqual(f.previewFile('agent-a', 'esc-rel'), { ok: false, reason: 'read-failed' });
+  assert.deepEqual(f.previewFile('agent-a', 'esc-sym'), { ok: false, reason: 'read-failed' });
+  assert.deepEqual(f.previewFile('agent-a', 'missing'), { ok: false, reason: 'not-found' });
+  assert.deepEqual(f.previewFile('agent-b', 'txt-a'), { ok: false, reason: 'not-found' });
+  assert.equal(f.previewFile('agent-b', 'txt-b').content, 'agent-b note');
+
+  const degraded = setupFixture(t, { mode: 'missing' });
+  assert.deepEqual(degraded.previewFile('agent-a', 'txt-a'), { ok: false, reason: 'read-failed' });
 });

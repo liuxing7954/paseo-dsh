@@ -85,7 +85,15 @@
       "zoomIn": "放大",
       "zoomReset": "适应屏幕",
       "prevImage": "上一张",
-      "nextImage": "下一张"
+      "nextImage": "下一张",
+      "fileOpen": "预览文件",
+      "filePreviewLoading": "正在加载文件…",
+      "filePreviewLoadFailed": "文件加载失败",
+      "filePreviewTooLarge": "文件过大，无法预览",
+      "filePreviewNotFound": "文件不存在或已过期",
+      "filePreviewBinaryHint": "二进制文件不支持纯文本预览。",
+      "filePreviewTruncated": "预览内容已截断，仅显示部分文件内容。",
+      "fileCopyContent": "复制内容"
     },
     "subagentPanel": {
       "title": "子代理",

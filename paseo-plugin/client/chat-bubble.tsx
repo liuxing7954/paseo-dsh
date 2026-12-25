@@ -20,11 +20,12 @@ import { captureHostBridge, GenuiBubbleBlock } from "./chat-bubble-genui";
 import {
   ChatBubbleUserImages,
   chatBubbleImagesRpcBinder,
+  matchUserAttachments,
   matchUserImages,
   resetChatBubbleImageCache,
 } from "./chat-bubble-images";
 
-export { matchUserImages, resetChatBubbleImageCache };
+export { matchUserAttachments, matchUserImages, resetChatBubbleImageCache };
 
 /**
  * Experimental main-chat bubble rows: draw the main conversation's user

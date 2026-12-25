@@ -86,7 +86,15 @@
       "zoomIn": "Zoom in",
       "zoomReset": "Fit screen",
       "prevImage": "Previous image",
-      "nextImage": "Next image"
+      "nextImage": "Next image",
+      "fileOpen": "Open file preview",
+      "filePreviewLoading": "Loading file…",
+      "filePreviewLoadFailed": "Failed to load file",
+      "filePreviewTooLarge": "File is too large to preview",
+      "filePreviewNotFound": "File not found or expired",
+      "filePreviewBinaryHint": "Binary file — plain text preview is not supported.",
+      "filePreviewTruncated": "Preview is truncated; showing only part of the file.",
+      "fileCopyContent": "Copy content"
     },
     "subagentPanel": {
       "title": "Sub-agents",

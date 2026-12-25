@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { copyText, Icon } from "@getpaseo/plugin/client/react-native";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   Image,
@@ -15,7 +15,9 @@ import {
 } from "react-native";
 import {
   chatBubbleAgentImagesRpc,
+  chatBubbleFilePreviewRpc,
   chatBubbleImageDataRpc,
+  type ChatBubbleAttachmentMeta,
   type ChatBubbleImageMeta,
   type ChatBubbleUserImagesEntry,
 } from "../shared/chat-bubble-images-api";
@@ -33,6 +35,7 @@ export type BubbleImageTarget = {
 
 type ListRpcInvoker = (input: { agentId: string }) => Promise<unknown>;
 type DataRpcInvoker = (input: { agentId: string; imageId: string }) => Promise<unknown>;
+type FilePreviewRpcInvoker = (input: { agentId: string; attachmentId: string }) => Promise<unknown>;
 type Theme = PluginTheme;
 
 type AgentSnapshot = {
@@ -47,6 +50,21 @@ type ImageEntryState =
   | { status: "ready"; dataUrl: string; sizeBytes: number }
   | { status: "error"; reason?: string };
 
+export type ChatBubbleFilePreviewData = {
+  fileName: string;
+  mimeType: string;
+  size: number;
+  isBinary: boolean;
+  content?: string;
+  truncated?: boolean;
+};
+
+export type FilePreviewEntryState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; preview: ChatBubbleFilePreviewData }
+  | { status: "error"; reason?: string };
+
 const EMPTY_ENTRIES: ChatBubbleUserImagesEntry[] = [];
 const INITIAL_AGENT_SNAPSHOT: AgentSnapshot = {
   entries: EMPTY_ENTRIES,
@@ -54,6 +72,8 @@ const INITIAL_AGENT_SNAPSHOT: AgentSnapshot = {
   lastFetchedAt: 0,
 };
 const IDLE_IMAGE_STATE: ImageEntryState = { status: "idle" };
+const IDLE_FILE_PREVIEW_STATE: FilePreviewEntryState = { status: "idle" };
+const FILE_PREVIEW_CACHE_MAX = 32;
 
 function nonEmpty(value: string | undefined): value is string {
   return typeof value === "string" && value !== "";
@@ -83,6 +103,100 @@ export function matchUserImages(
     if (byText) return Array.isArray(byText.images) ? byText.images : [];
   }
   return [];
+}
+
+function matchUserEntry(
+  entries: readonly ChatBubbleUserImagesEntry[] | null | undefined,
+  target: BubbleImageTarget,
+): ChatBubbleUserImagesEntry | undefined {
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  if (nonEmpty(target.messageId)) {
+    const byMessageId = entries.find((entry) => entry?.messageId === target.messageId);
+    if (byMessageId) return byMessageId;
+  }
+  if (nonEmpty(target.clientMessageId)) {
+    const byClientMessageId = entries.find((entry) => entry?.clientMessageId === target.clientMessageId);
+    if (byClientMessageId) return byClientMessageId;
+  }
+  if (typeof target.text === "string") {
+    return entries.find(
+      (entry) => entry?.text === target.text && (entry.images?.length > 0 || (entry.attachments?.length ?? 0) > 0),
+    ) ?? entries.find((entry) => entry?.text === target.text);
+  }
+  return undefined;
+}
+
+export function matchUserAttachments(
+  entries: readonly ChatBubbleUserImagesEntry[] | null | undefined,
+  target: BubbleImageTarget,
+): ChatBubbleAttachmentMeta[] {
+  const matched = matchUserEntry(entries, target);
+  return matched && Array.isArray(matched.attachments) ? matched.attachments : [];
+}
+
+export function matchUserMedia(
+  entries: readonly ChatBubbleUserImagesEntry[] | null | undefined,
+  target: BubbleImageTarget,
+): { images: ChatBubbleImageMeta[]; attachments: ChatBubbleAttachmentMeta[] } {
+  const matched = matchUserEntry(entries, target);
+  return {
+    images: matched && Array.isArray(matched.images) ? matched.images : [],
+    attachments: matched && Array.isArray(matched.attachments) ? matched.attachments : [],
+  };
+}
+
+export function extractExtensionLabel(fileName: string, mimeType?: string): string {
+  const name = typeof fileName === "string" ? fileName : "";
+  const base = name.split(/[\\/]/).pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  const rawExt = dot > 0 && dot < base.length - 1 ? base.slice(dot + 1).trim() : "";
+  const normalized = rawExt.toLowerCase();
+  if (normalized === "jpeg" || normalized === "jpe" || normalized === "jpg") return "JPG";
+  if (normalized === "markdown" || normalized === "mdown") return "MD";
+  if (/^[a-z0-9]{1,8}$/.test(rawExt)) return rawExt.toUpperCase();
+
+  const mime = typeof mimeType === "string" ? mimeType.toLowerCase().split(";")[0]?.trim() ?? "" : "";
+  const mimeSubtype = mime.includes("/") ? mime.slice(mime.indexOf("/") + 1) : "";
+  if (mimeSubtype === "jpeg" || mimeSubtype === "jpg") return "JPG";
+  if (mimeSubtype === "markdown") return "MD";
+  const cleanSubtype = mimeSubtype.replace(/^x-/, "").replace(/\+.*$/, "");
+  return /^[a-z0-9]{1,8}$/.test(cleanSubtype) ? cleanSubtype.toUpperCase() : "FILE";
+}
+
+export function formatChatBubbleFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const CODE_EXTENSIONS = new Set([
+  "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "py", "java", "c", "h", "cpp", "cc", "hpp",
+  "cs", "go", "rs", "rb", "php", "swift", "kt", "kts", "sh", "bash", "zsh", "fish", "sql", "html", "htm",
+  "css", "scss", "less", "xml", "yaml", "yml", "toml", "ini", "vue", "svelte",
+]);
+const DOC_EXTENSIONS = new Set([
+  "md", "markdown", "txt", "text", "log", "pdf", "doc", "docx", "rtf", "csv", "tsv", "odt", "tex",
+]);
+const ARCHIVE_EXTENSIONS = new Set([
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "jar", "war", "dmg",
+]);
+
+export function pickAttachmentIcon(meta: ChatBubbleAttachmentMeta): string {
+  const base = (meta.fileName || "").split(/[\\/]/).pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  const ext = dot >= 0 ? base.slice(dot + 1).toLowerCase() : "";
+  if (meta.kind === "external") return "Link";
+  if (CODE_EXTENSIONS.has(ext) || meta.mimeType === "application/json" || meta.mimeType === "application/javascript") {
+    return "FileCode";
+  }
+  if (ARCHIVE_EXTENSIONS.has(ext) || meta.mimeType === "application/zip") {
+    return "FileArchive";
+  }
+  if (DOC_EXTENSIONS.has(ext) || meta.kind === "text" || (meta.mimeType || "").startsWith("text/")) {
+    return "FileText";
+  }
+  return "File";
 }
 
 function estimateDataUrlBytes(dataUrl: string): number {
@@ -115,6 +229,8 @@ export function createChatBubbleImageStore(options?: {
   const listInFlight = new Map<string, Promise<ChatBubbleUserImagesEntry[]>>();
   const imageStates = new Map<string, ImageEntryState>();
   const dataInFlight = new Map<string, Promise<ImageEntryState>>();
+  const fileStates = new Map<string, FilePreviewEntryState>();
+  const fileInFlight = new Map<string, Promise<FilePreviewEntryState>>();
   let imageBytesTotal = 0;
 
   function notify(): void {
@@ -129,6 +245,14 @@ export function createChatBubbleImageStore(options?: {
 
   function imageKey(agentId: string, imageId: string): string {
     return `${agentId}\0${imageId}`;
+  }
+
+  function fileKey(agentId: string, attachmentId: string): string {
+    return `${agentId}\0${attachmentId}`;
+  }
+
+  function getFilePreviewState(agentId: string, attachmentId: string): FilePreviewEntryState {
+    return fileStates.get(fileKey(agentId, attachmentId)) ?? IDLE_FILE_PREVIEW_STATE;
   }
 
   function getAgentSnapshot(agentId: string): AgentSnapshot {
@@ -306,12 +430,122 @@ export function createChatBubbleImageStore(options?: {
     return ensureImageData(agentId, imageId, invokeData, { force: true });
   }
 
+  function trimFileCache(protectKey: string): void {
+    while (fileStates.size > FILE_PREVIEW_CACHE_MAX) {
+      const oldest = fileStates.keys().next().value;
+      if (oldest === undefined || (oldest === protectKey && fileStates.size === 1)) break;
+      fileStates.delete(oldest);
+    }
+  }
+
+  function ensureFilePreview(
+    agentId: string,
+    attachmentId: string,
+    invokeFile: FilePreviewRpcInvoker | null,
+    opts?: { force?: boolean },
+  ): Promise<FilePreviewEntryState> {
+    const key = fileKey(agentId, attachmentId);
+    const force = opts?.force === true;
+    if (!agentId || !attachmentId || invokeFile === null) {
+      return Promise.resolve(getFilePreviewState(agentId, attachmentId));
+    }
+
+    const existingFlight = fileInFlight.get(key);
+    if (existingFlight) return existingFlight;
+    const current = fileStates.get(key);
+    if (current?.status === "ready" && !force) {
+      fileStates.delete(key);
+      fileStates.set(key, current);
+      return Promise.resolve(current);
+    }
+    if (current?.status === "error" && !force) {
+      return Promise.resolve(current);
+    }
+
+    const gen = generation;
+    let invokePromise: Promise<unknown>;
+    try {
+      invokePromise = Promise.resolve(invokeFile({ agentId, attachmentId }));
+    } catch (error) {
+      invokePromise = Promise.reject(error);
+    }
+    const promise = invokePromise
+      .then((raw): FilePreviewEntryState => {
+        const res = raw as
+          | {
+              ok?: boolean;
+              fileName?: unknown;
+              mimeType?: unknown;
+              size?: unknown;
+              isBinary?: unknown;
+              content?: unknown;
+              truncated?: unknown;
+              reason?: unknown;
+            }
+          | null
+          | undefined;
+        if (gen !== generation) return IDLE_FILE_PREVIEW_STATE;
+        if (res && res.ok === true) {
+          const content = typeof res.content === "string" ? res.content : undefined;
+          const next: FilePreviewEntryState = {
+            status: "ready",
+            preview: {
+              fileName: typeof res.fileName === "string" ? res.fileName : "",
+              mimeType: typeof res.mimeType === "string" ? res.mimeType : "",
+              size: typeof res.size === "number" && res.size >= 0 ? res.size : 0,
+              isBinary: res.isBinary === true,
+              ...(content !== undefined ? { content } : {}),
+              ...(res.truncated === true ? { truncated: true } : {}),
+            },
+          };
+          fileStates.delete(key);
+          fileStates.set(key, next);
+          trimFileCache(key);
+          return next;
+        }
+        const reason = typeof res?.reason === "string" ? res.reason : "read-failed";
+        const failed: FilePreviewEntryState = { status: "error", reason };
+        fileStates.delete(key);
+        fileStates.set(key, failed);
+        trimFileCache(key);
+        return failed;
+      })
+      .catch((): FilePreviewEntryState => {
+        if (gen !== generation) return IDLE_FILE_PREVIEW_STATE;
+        const failed: FilePreviewEntryState = { status: "error", reason: "read-failed" };
+        fileStates.delete(key);
+        fileStates.set(key, failed);
+        trimFileCache(key);
+        return failed;
+      })
+      .then((state) => {
+        fileInFlight.delete(key);
+        if (gen === generation) notify();
+        return state;
+      });
+    fileInFlight.set(key, promise);
+    fileStates.delete(key);
+    fileStates.set(key, { status: "loading" });
+    notify();
+    return promise;
+  }
+
+  function retryFilePreview(
+    agentId: string,
+    attachmentId: string,
+    invokeFile: FilePreviewRpcInvoker | null,
+  ): Promise<FilePreviewEntryState> {
+    return ensureFilePreview(agentId, attachmentId, invokeFile, { force: true });
+  }
+
   function reset(): void {
     generation += 1;
     agentSnapshots.clear();
     listInFlight.clear();
     imageStates.clear();
     dataInFlight.clear();
+    fileStates.clear();
+    fileInFlight.clear();
     imageBytesTotal = 0;
     notify();
   }
@@ -325,11 +559,14 @@ export function createChatBubbleImageStore(options?: {
     },
     getAgentSnapshot,
     getImageState,
+    getFilePreviewState,
     getImageBytesTotal: () => imageBytesTotal,
     loadAgentImages,
     ensureAgentImages,
     ensureImageData,
     retryImageData,
+    ensureFilePreview,
+    retryFilePreview,
     reset,
   };
 }
@@ -431,6 +668,7 @@ function useSafeContextRpc(contract: unknown): ((input: never) => Promise<unknow
 function useBubbleImageInvokers(): {
   invokeList: ListRpcInvoker | null;
   invokeData: DataRpcInvoker | null;
+  invokeFile: FilePreviewRpcInvoker | null;
 } {
   useSyncExternalStore(
     chatBubbleImagesRpcBinder.subscribe,
@@ -440,6 +678,7 @@ function useBubbleImageInvokers(): {
   const boundClient = chatBubbleImagesRpcBinder.getClient();
   const hookListRpc = useSafeContextRpc(chatBubbleAgentImagesRpc);
   const hookDataRpc = useSafeContextRpc(chatBubbleImageDataRpc);
+  const hookFileRpc = useSafeContextRpc(chatBubbleFilePreviewRpc);
 
   const invokeList = useMemo<ListRpcInvoker | null>(() => {
     if (boundClient && typeof boundClient.rpc === "function") {
@@ -459,7 +698,15 @@ function useBubbleImageInvokers(): {
     return null;
   }, [boundClient, hookDataRpc]);
 
-  return { invokeList, invokeData };
+  const invokeFile = useMemo<FilePreviewRpcInvoker | null>(() => {
+    if (boundClient && typeof boundClient.rpc === "function") {
+      return (input) => callBoundClientRpc(boundClient, chatBubbleFilePreviewRpc, input);
+    }
+    if (hookFileRpc) return (input) => hookFileRpc(input as never);
+    return null;
+  }, [boundClient, hookFileRpc]);
+
+  return { invokeList, invokeData, invokeFile };
 }
 
 export function ChatBubbleUserImages({
@@ -477,6 +724,7 @@ export function ChatBubbleUserImages({
   theme: Theme;
   compact?: boolean;
 }) {
+  void compact;
   const { t } = useTranslation();
   const { invokeList, invokeData } = useBubbleImageInvokers();
   const subscribe = useCallback(
@@ -486,6 +734,7 @@ export function ChatBubbleUserImages({
   const getSnapshot = useCallback(() => defaultImageStore.getAgentSnapshot(agentId), [agentId]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [openAttachment, setOpenAttachment] = useState<ChatBubbleAttachmentMeta | null>(null);
 
   useEffect(() => {
     if (!agentId) return;
@@ -500,9 +749,9 @@ export function ChatBubbleUserImages({
     );
   }, [agentId, messageId, clientMessageId, text, invokeList]);
 
-  const images = useMemo(
+  const media = useMemo(
     () =>
-      matchUserImages(snapshot.entries, {
+      matchUserMedia(snapshot.entries, {
         ...(messageId !== undefined ? { messageId } : {}),
         ...(clientMessageId !== undefined ? { clientMessageId } : {}),
         text,
@@ -510,24 +759,23 @@ export function ChatBubbleUserImages({
     [snapshot.entries, messageId, clientMessageId, text],
   );
 
-  if (images.length === 0 || !agentId) return null;
+  const images = media.images;
+  const attachments = media.attachments;
+  if ((images.length === 0 && attachments.length === 0) || !agentId) return null;
+
+  const hasText = typeof text === "string" && text.length > 0;
 
   return (
-    <View style={[styles.imagesRoot, { marginBottom: text.length > 0 ? 8 : 0 }]}>
+    <View style={styles.imagesRoot}>
       <View
-        style={
-          images.length === 1
-            ? styles.singleImageWrap
-            : styles.multiImageGrid
-        }
+        testID="chat-bubble-media-chips"
+        style={[styles.chipsRow, { marginBottom: hasText ? 6 : 0 }]}
       >
         {images.map((meta, index) => (
           <ChatBubbleThumbnailItem
-            key={meta.id || `${index}`}
+            key={meta.id || `img-${index}`}
             agentId={agentId}
             meta={meta}
-            single={images.length === 1}
-            compact={compact === true}
             theme={theme}
             retryLabel={t("timeline.chatBubble.imageRetry")}
             loadFailedLabel={t("timeline.chatBubble.imageLoadFailed")}
@@ -538,8 +786,17 @@ export function ChatBubbleUserImages({
             }}
           />
         ))}
+        {attachments.map((meta, index) => (
+          <ChatBubbleAttachmentChip
+            key={meta.id || `att-${index}`}
+            meta={meta}
+            theme={theme}
+            openLabel={t("timeline.chatBubble.fileOpen")}
+            onOpen={() => setOpenAttachment(meta)}
+          />
+        ))}
       </View>
-      {viewerIndex !== null ? (
+      {viewerIndex !== null && images.length > 0 ? (
         <ChatBubbleImageLightbox
           open={true}
           agentId={agentId}
@@ -549,6 +806,15 @@ export function ChatBubbleUserImages({
           onClose={() => setViewerIndex(null)}
         />
       ) : null}
+      {openAttachment !== null ? (
+        <ChatBubbleFilePreviewModal
+          open={true}
+          agentId={agentId}
+          attachment={openAttachment}
+          theme={theme}
+          onClose={() => setOpenAttachment(null)}
+        />
+      ) : null}
     </View>
   );
 }
@@ -556,8 +822,6 @@ export function ChatBubbleUserImages({
 export function ChatBubbleThumbnailItem({
   agentId,
   meta,
-  single,
-  compact,
   theme,
   retryLabel,
   loadFailedLabel,
@@ -567,8 +831,8 @@ export function ChatBubbleThumbnailItem({
 }: {
   agentId: string;
   meta: ChatBubbleImageMeta;
-  single: boolean;
-  compact: boolean;
+  single?: boolean;
+  compact?: boolean;
   theme: Theme;
   retryLabel: string;
   loadFailedLabel: string;
@@ -592,70 +856,324 @@ export function ChatBubbleThumbnailItem({
     void defaultImageStore.ensureImageData(agentId, meta.id, invokeData);
   }, [agentId, meta.id, invokeData]);
 
-  const frameStyle = single
-    ? {
-        width: compact ? 168 : 200,
-        height: compact ? 120 : 140,
-      }
-    : styles.gridThumbFrame;
-
-  if (imageState.status === "ready") {
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${openLabel}: ${meta.fileName}`}
-        testID={`chat-bubble-image-thumb-${meta.id}`}
-        onPress={onOpen}
-        style={[frameStyle, styles.thumbPressable, { borderColor: theme.colors.border }]}
-      >
-        <Image
-          source={{ uri: imageState.dataUrl }}
-          resizeMode="cover"
-          style={styles.thumbImage}
-          accessibilityLabel={meta.fileName}
-        />
-      </Pressable>
-    );
-  }
+  const extLabel = extractExtensionLabel(meta.fileName, meta.mimeType);
+  const isError = imageState.status === "error";
 
   return (
-    <View
-      testID={`chat-bubble-image-placeholder-${meta.id}`}
-      style={[
-        frameStyle,
-        styles.thumbPlaceholderBox,
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${openLabel}: ${meta.fileName}`}
+      testID={`chat-bubble-image-thumb-${meta.id}`}
+      onPress={onOpen}
+      style={({ pressed }: { pressed: boolean }) => [
+        styles.mediaChip,
         {
           borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1 ?? theme.colors.surface2,
+          backgroundColor: theme.colors.surface1,
+          opacity: pressed ? 0.75 : 1,
         },
       ]}
     >
-      <Icon name="Image" size={22} color={theme.colors.foregroundMuted} />
-      {imageState.status === "error" ? (
-        <>
-          <Text
-            numberOfLines={1}
-            style={[styles.errorFileName, { color: theme.colors.foregroundMuted }]}
-          >
-            {meta.fileName}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${retryLabel} ${loadFailedLabel}`.trim()}
-            testID={`chat-bubble-image-retry-${meta.id}`}
-            onPress={() => onRetry(meta.id)}
-            style={({ pressed }: { pressed: boolean }) => [
-              styles.retryChip,
-              { backgroundColor: theme.colors.accent, opacity: pressed ? 0.7 : 1 },
-            ]}
-          >
-            <Text style={[styles.retryChipText, { color: theme.colors.accentForeground ?? "#ffffff" }]}>
-              {retryLabel}
-            </Text>
-          </Pressable>
-        </>
+      {imageState.status === "ready" ? (
+        <Image
+          source={{ uri: imageState.dataUrl }}
+          resizeMode="cover"
+          style={styles.chipThumbImage}
+          accessibilityLabel={meta.fileName}
+        />
+      ) : (
+        <View
+          testID={`chat-bubble-image-placeholder-${meta.id}`}
+          style={[styles.chipThumbBox, { backgroundColor: theme.colors.surface2 }]}
+        >
+          <Icon name="Image" size={13} color={theme.colors.foregroundMuted} />
+        </View>
+      )}
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="middle"
+        style={[styles.chipFileName, { color: theme.colors.foreground }]}
+      >
+        {meta.fileName}
+      </Text>
+      {isError ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${retryLabel} ${loadFailedLabel}`.trim()}
+          testID={`chat-bubble-image-retry-${meta.id}`}
+          hitSlop={6}
+          onPress={() => onRetry(meta.id)}
+          style={({ pressed }: { pressed: boolean }) => [
+            styles.chipRetryButton,
+            { opacity: pressed ? 0.5 : 1 },
+          ]}
+        >
+          <Icon name="RotateCw" size={11} color={theme.colors.foregroundMuted} />
+        </Pressable>
       ) : null}
-    </View>
+      <Text style={[styles.chipExtLabel, { color: theme.colors.foregroundMuted }]}>
+        {extLabel}
+      </Text>
+    </Pressable>
+  );
+}
+
+export function ChatBubbleAttachmentChip({
+  meta,
+  theme,
+  openLabel,
+  onOpen,
+}: {
+  meta: ChatBubbleAttachmentMeta;
+  theme: Theme;
+  openLabel: string;
+  onOpen: () => void;
+}) {
+  const iconName = pickAttachmentIcon(meta);
+  const title = meta.fileName || meta.label || "";
+  const tag = meta.label && meta.label.trim() !== "" ? meta.label : extractExtensionLabel(title, meta.mimeType);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${openLabel}: ${title}`}
+      testID={`chat-bubble-attachment-chip-${meta.id}`}
+      onPress={onOpen}
+      style={({ pressed }: { pressed: boolean }) => [
+        styles.mediaChip,
+        {
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          opacity: pressed ? 0.75 : 1,
+        },
+      ]}
+    >
+      <View style={[styles.chipThumbBox, { backgroundColor: theme.colors.surface2 }]}>
+        <Icon name={iconName} size={13} color={theme.colors.foregroundMuted} />
+      </View>
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="middle"
+        style={[styles.chipFileName, { color: theme.colors.foreground }]}
+      >
+        {title}
+      </Text>
+      {tag ? (
+        <Text style={[styles.chipExtLabel, { color: theme.colors.foregroundMuted }]}>
+          {tag}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+}
+
+export function ChatBubbleFilePreviewModal({
+  open = true,
+  agentId,
+  attachment,
+  theme,
+  onClose,
+}: {
+  open?: boolean;
+  agentId: string;
+  attachment: ChatBubbleAttachmentMeta | null;
+  theme: Theme;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { invokeFile } = useBubbleImageInvokers();
+  const attachmentId = attachment?.id ?? "";
+  const getPreviewSnapshot = useCallback(
+    () => (attachmentId ? defaultImageStore.getFilePreviewState(agentId, attachmentId) : IDLE_FILE_PREVIEW_STATE),
+    [agentId, attachmentId],
+  );
+  const previewState = useSyncExternalStore(
+    defaultImageStore.subscribe,
+    getPreviewSnapshot,
+    getPreviewSnapshot,
+  );
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [agentId, attachmentId, open]);
+
+  useEffect(() => {
+    if (!open || !agentId || !attachmentId) return;
+    void defaultImageStore.ensureFilePreview(agentId, attachmentId, invokeFile);
+  }, [open, agentId, attachmentId, invokeFile]);
+
+  if (!open || !attachment) return null;
+
+  const iconName = pickAttachmentIcon(attachment);
+  const preview = previewState.status === "ready" ? previewState.preview : null;
+  const fileName = preview?.fileName || attachment.fileName || attachment.label || "";
+  const mimeType = preview?.mimeType || attachment.mimeType || "";
+  const size = preview ? preview.size : attachment.size;
+  const extLabel = attachment.label && attachment.label.trim() !== ""
+    ? attachment.label
+    : extractExtensionLabel(fileName, mimeType);
+  const canCopyText = preview !== null && preview.isBinary === false && typeof preview.content === "string";
+  const content = canCopyText && preview ? preview.content ?? "" : "";
+
+  const handleCopy = () => {
+    if (!canCopyText) return;
+    void (async () => {
+      try {
+        await copyText(content);
+        setCopied(true);
+      } catch {
+        setCopied(false);
+      }
+    })();
+  };
+
+  const errorLabel = previewState.status === "error"
+    ? previewState.reason === "not-found"
+      ? t("timeline.chatBubble.filePreviewNotFound")
+      : previewState.reason === "too-large"
+        ? t("timeline.chatBubble.filePreviewTooLarge")
+        : t("timeline.chatBubble.filePreviewLoadFailed")
+    : "";
+
+  return (
+    <Modal
+      visible={open}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={styles.fileModalRoot}>
+        <Pressable
+          testID="chat-bubble-file-preview-backdrop"
+          accessibilityLabel={t("timeline.chatBubble.closeImage")}
+          onPress={onClose}
+          style={[styles.lightboxBackdrop, { backgroundColor: "rgba(0, 0, 0, 0.5)" }]}
+        />
+        <View
+          testID="chat-bubble-file-preview-card"
+          style={[styles.fileModalCard, { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border }]}
+        >
+          <View style={[styles.fileModalHeader, { borderBottomColor: theme.colors.border }]}>
+            <Icon name={iconName} size={16} color={theme.colors.foregroundMuted} />
+            <View style={styles.fileModalHeaderText}>
+              <Text numberOfLines={1} ellipsizeMode="middle" style={[styles.fileModalTitle, { color: theme.colors.foreground }]}>
+                {fileName}
+              </Text>
+              <Text numberOfLines={1} style={[styles.fileModalMeta, { color: theme.colors.foregroundMuted }]}>
+                {`${formatChatBubbleFileSize(size)}${mimeType ? ` · ${mimeType}` : ""}`}
+              </Text>
+            </View>
+            {extLabel ? (
+              <Text style={[styles.chipExtLabel, { color: theme.colors.foregroundMuted }]}>{extLabel}</Text>
+            ) : null}
+            {canCopyText ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("timeline.chatBubble.fileCopyContent")}
+                testID="chat-bubble-file-preview-copy"
+                onPress={handleCopy}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.fileModalActionBtn,
+                  { borderColor: theme.colors.border, opacity: pressed ? 0.6 : 1 },
+                ]}
+              >
+                <Icon
+                  name={copied ? "Check" : "Copy"}
+                  size={14}
+                  color={copied ? (theme.colors.accent ?? theme.colors.foreground) : theme.colors.foregroundMuted}
+                />
+                {copied ? (
+                  <Text testID="chat-bubble-file-preview-copied" style={[styles.fileModalActionText, { color: theme.colors.foreground }]}>
+                    {t("timeline.row.copied")}
+                  </Text>
+                ) : null}
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("timeline.chatBubble.closeImage")}
+              testID="chat-bubble-file-preview-close"
+              onPress={onClose}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.fileModalActionBtn,
+                { borderColor: theme.colors.border, opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+
+          <View style={styles.fileModalBody}>
+            {previewState.status === "loading" || previewState.status === "idle" ? (
+              <View style={styles.fileModalCenterState}>
+                <Text style={[styles.fileModalStateText, { color: theme.colors.foregroundMuted }]}>
+                  {t("timeline.chatBubble.filePreviewLoading")}
+                </Text>
+              </View>
+            ) : previewState.status === "error" ? (
+              <View style={styles.fileModalCenterState}>
+                <Icon name={iconName} size={22} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.fileModalStateText, { color: theme.colors.foreground }]}>
+                  {errorLabel}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("timeline.chatBubble.imageRetry")}
+                  testID="chat-bubble-file-preview-retry"
+                  onPress={() => {
+                    void defaultImageStore.retryFilePreview(agentId, attachment.id, invokeFile);
+                  }}
+                  style={({ pressed }: { pressed: boolean }) => [
+                    styles.fileModalRetryBtn,
+                    { backgroundColor: theme.colors.surface2, opacity: pressed ? 0.7 : 1 },
+                  ]}
+                >
+                  <Text style={[styles.fileModalRetryText, { color: theme.colors.foreground }]}>
+                    {t("timeline.chatBubble.imageRetry")}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : preview && preview.isBinary ? (
+              <View testID="chat-bubble-file-preview-binary" style={[styles.fileBinaryCard, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
+                <Icon name={iconName} size={28} color={theme.colors.foregroundMuted} />
+                <View style={styles.fileBinaryInfo}>
+                  <Text style={[styles.fileModalTitle, { color: theme.colors.foreground }]}>{preview.fileName || fileName}</Text>
+                  <Text style={[styles.fileModalMeta, { color: theme.colors.foregroundMuted }]}>
+                    {`MIME: ${preview.mimeType || mimeType || "-"}`}
+                  </Text>
+                  <Text style={[styles.fileModalMeta, { color: theme.colors.foregroundMuted }]}>
+                    {`${formatChatBubbleFileSize(preview.size)} · ${preview.size} B`}
+                  </Text>
+                </View>
+                <Text style={[styles.fileModalStateText, { color: theme.colors.foregroundMuted }]}>
+                  {t("timeline.chatBubble.filePreviewBinaryHint")}
+                </Text>
+              </View>
+            ) : (
+              <ScrollView style={styles.filePreviewScroll} nestedScrollEnabled>
+                <Text
+                  selectable
+                  testID="chat-bubble-file-preview-text"
+                  style={[styles.filePreviewCodeText, { color: theme.colors.foreground }]}
+                >
+                  {content}
+                </Text>
+                {preview?.truncated ? (
+                  <Text
+                    testID="chat-bubble-file-preview-truncated"
+                    style={[styles.fileTruncatedText, { color: theme.colors.foregroundMuted, borderTopColor: theme.colors.border }]}
+                  >
+                    {t("timeline.chatBubble.filePreviewTruncated")}
+                  </Text>
+                ) : null}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -928,50 +1446,140 @@ const styles = StyleSheet.create({
     alignSelf: "flex-end",
     maxWidth: "100%",
   },
-  singleImageWrap: {
-    flexDirection: "row",
-  },
-  multiImageGrid: {
+  chipsRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
   },
-  gridThumbFrame: {
-    width: 88,
-    height: 88,
-  },
-  thumbPressable: {
+  mediaChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
     borderRadius: 8,
+    borderWidth: 1,
+    maxWidth: "100%",
+  },
+  chipThumbImage: {
+    width: 22,
+    height: 22,
+    borderRadius: 4,
+  },
+  chipThumbBox: {
+    width: 22,
+    height: 22,
+    borderRadius: 4,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  chipFileName: {
+    fontSize: 12.5,
+    fontWeight: "500",
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: 220,
+  },
+  chipExtLabel: {
+    fontSize: 11,
+  },
+  chipRetryButton: {
+    padding: 2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  fileModalRoot: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 16,
+  },
+  fileModalCard: {
+    width: "92%",
+    maxWidth: 680,
+    borderRadius: 12,
     borderWidth: 1,
     overflow: "hidden",
   },
-  thumbImage: {
-    width: "100%",
-    height: "100%",
+  fileModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
   },
-  thumbPlaceholderBox: {
-    borderRadius: 8,
-    borderWidth: 1,
+  fileModalHeaderText: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  fileModalTitle: {
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  fileModalMeta: {
+    fontSize: 11.5,
+  },
+  fileModalActionBtn: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 4,
+    minWidth: 30,
+    height: 30,
     paddingHorizontal: 6,
-    overflow: "hidden",
-  },
-  errorFileName: {
-    fontSize: 10,
-    maxWidth: "100%",
-  },
-  retryChip: {
     borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    borderWidth: 1,
+  },
+  fileModalActionText: {
+    fontSize: 12,
+  },
+  fileModalBody: {
+    padding: 12,
+  },
+  fileModalCenterState: {
     alignItems: "center",
     justifyContent: "center",
+    gap: 10,
+    paddingVertical: 24,
   },
-  retryChipText: {
-    fontSize: 11,
+  fileModalStateText: {
+    fontSize: 13,
+  },
+  fileModalRetryBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  fileModalRetryText: {
+    fontSize: 13,
     fontWeight: "600",
+  },
+  filePreviewScroll: {
+    maxHeight: 460,
+  },
+  filePreviewCodeText: {
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    fontSize: 12.5,
+    lineHeight: 19,
+  },
+  fileTruncatedText: {
+    marginTop: 10,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    fontSize: 12,
+  },
+  fileBinaryCard: {
+    alignItems: "center",
+    gap: 12,
+    padding: 18,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  fileBinaryInfo: {
+    alignItems: "center",
+    gap: 3,
   },
   lightboxRoot: {
     flex: 1,

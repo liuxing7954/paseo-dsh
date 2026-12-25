@@ -501,6 +501,7 @@ function loadRenderableBubble(rnOverrides) {
     Platform: { OS: 'ios', select: (o) => o.ios ?? o.default },
     ...(rnOverrides || {}),
   });
+  const copiedTexts = [];
   delete require.cache[i18nPath];
   delete require.cache[bubblePath];
   delete require.cache[imagesPath];
@@ -511,7 +512,7 @@ function loadRenderableBubble(rnOverrides) {
     }
     if (request === '@getpaseo/plugin/client/react-native') {
       return {
-        copyText: async () => {},
+        copyText: async (text) => { copiedTexts.push(text); },
         Icon: function Icon(props) { return { type: 'Icon', props }; },
         useToast: () => ({ show() {}, error() {} }),
       };
@@ -519,9 +520,11 @@ function loadRenderableBubble(rnOverrides) {
     return originalLoad.apply(this, arguments);
   };
   try {
+    const i18nMod = require('../client/i18n.ts');
+    i18nMod.setLanguageOverride('en');
     const mod = require('../client/chat-bubble.tsx');
     const images = require('../client/chat-bubble-images.tsx');
-    return { ...mod, __images: images, __rnStub: rnStub };
+    return { ...mod, __images: images, __rnStub: rnStub, __copiedTexts: copiedTexts };
   } finally {
     Module._load = originalLoad;
     if (savedI18n) require.cache[i18nPath] = savedI18n;
@@ -848,7 +851,7 @@ test('contributeChatBubbles binds client.rpc by reference count and releases it 
   assert.equal(chatBubbleImagesRpcBinder.getClient(), before);
 });
 
-test('user bubble renders image thumbnails, retry chip, and full Lightbox open/switch/zoom/close + Esc keys', async () => {
+test('user bubble renders 22x22 compact image chips with ext tags, retry, and full Lightbox preview', async () => {
   const fresh = loadRenderableBubble();
   const { ChatBubbleUserImages, ChatBubbleThumbnailItem, ChatBubbleImageLightbox } = fresh.__images;
   const { Image: RNImage, Modal: RNModal, ScrollView: RNScrollView } = fresh.__rnStub;
@@ -865,7 +868,10 @@ test('user bubble renders image thumbnails, retry chip, and full Lightbox open/s
       messageId: 'm-pics',
       clientMessageId: 'cm-pics',
       text: '看图',
-      images: [metaImg('img1', 'first.png'), metaImg('img2', 'second.png')],
+      images: [
+        { ...metaImg('img1', '1000044372.jpg'), mimeType: 'image/jpeg' },
+        metaImg('img2', 'second.png'),
+      ],
     },
   ];
   const rpcMock = async (contractOrName, input) => {
@@ -878,7 +884,7 @@ test('user bubble renders image thumbnails, retry chip, and full Lightbox open/s
       const count = (dataCalls.get(input.imageId) || 0) + 1;
       dataCalls.set(input.imageId, count);
       if (input.imageId === 'img1') {
-        return { ok: true, dataUrl: 'data:image/png;base64,AAA1', mimeType: 'image/png', fileName: 'first.png', size: 1024 };
+        return { ok: true, dataUrl: 'data:image/png;base64,AAA1', mimeType: 'image/jpeg', fileName: '1000044372.jpg', size: 1024 };
       }
       if (count === 1) return { ok: false, reason: 'read-failed' };
       return { ok: true, dataUrl: 'data:image/png;base64,BBB2', mimeType: 'image/png', fileName: 'second.png', size: 1024 };
@@ -962,42 +968,73 @@ test('user bubble renders image thumbnails, retry chip, and full Lightbox open/s
     const thumbs = collectElementsByType(userImagesTree, ChatBubbleThumbnailItem);
     assert.equal(thumbs.length, 2, 'two matched images render two thumbnail items');
 
-    // Thumbnail 1 loads its bytes via client.rpc and renders cover Image at 88x88 grid frame.
+    // Shared chips row layout.
+    const chipsRow = findOneByTestID(userImagesTree, 'chat-bubble-media-chips');
+    assert.equal(chipsRow.props.style[0].flexDirection, 'row');
+    assert.equal(chipsRow.props.style[0].flexWrap, 'wrap');
+    assert.equal(chipsRow.props.style[0].gap, 6);
+    assert.equal(chipsRow.props.style[1].marginBottom, 6, 'hasText -> 6px bottom margin');
+
+    // Image chip 1 loads its bytes and renders a compact 22x22 cover thumbnail + filename + JPG tag.
     let thumb1Tree = thumb1Harness.render(thumbs[0].type, thumbs[0].props);
-    assert.ok(findByTestID(thumb1Tree, 'chat-bubble-image-thumb-img1').length === 0, 'placeholder while bytes load');
+    const thumb1LoadingBtn = findOneByTestID(thumb1Tree, 'chat-bubble-image-thumb-img1');
+    assert.equal(findOneByTestID(thumb1Tree, 'chat-bubble-image-placeholder-img1') !== undefined, true, '22x22 placeholder while bytes load');
+    assert.ok(collectIconNames(thumb1LoadingBtn).includes('Image'), 'loading chip shows Image icon');
+    assert.ok(collectTextValues(thumb1LoadingBtn).includes('JPG'));
     await settleImages();
     thumb1Tree = thumb1Harness.render(thumbs[0].type, thumbs[0].props);
     const thumb1Btn = findOneByTestID(thumb1Tree, 'chat-bubble-image-thumb-img1');
+    const thumb1Style = thumb1Btn.props.style({ pressed: false });
+    assert.equal(thumb1Style[0].flexDirection, 'row');
+    assert.equal(thumb1Style[0].alignItems, 'center');
+    assert.equal(thumb1Style[0].gap, 6);
+    assert.equal(thumb1Style[0].paddingHorizontal, 8);
+    assert.equal(thumb1Style[0].paddingVertical, 5);
+    assert.equal(thumb1Style[0].borderRadius, 8);
+    assert.equal(thumb1Style[0].borderWidth, 1);
+    assert.equal(thumb1Style[0].maxWidth, '100%');
+    assert.equal(thumb1Style[0].width, undefined, 'no fixed big thumbnail width');
+    assert.equal(thumb1Style[0].height, undefined, 'no fixed big thumbnail height');
+    assert.equal(thumb1Style[1].backgroundColor, '#222', 'surface1 chip background');
     const coverImages = collectElementsByType(thumb1Btn, RNImage);
     assert.equal(coverImages.length, 1);
     assert.equal(coverImages[0].props.resizeMode, 'cover');
     assert.equal(coverImages[0].props.source.uri, 'data:image/png;base64,AAA1');
-    assert.equal(thumb1Btn.props.style[0].width, 88);
-    assert.equal(thumb1Btn.props.style[0].height, 88);
-    assert.equal(thumb1Btn.props.style[1].borderRadius, 8);
+    assert.equal(coverImages[0].props.style.width, 22);
+    assert.equal(coverImages[0].props.style.height, 22);
+    assert.equal(coverImages[0].props.style.borderRadius, 4);
+    assert.ok(collectTextValues(thumb1Btn).includes('1000044372.jpg'));
+    assert.ok(collectTextValues(thumb1Btn).includes('JPG'), 'jpg extension tag shown uppercase as JPG');
+    const nameTextEl = collectElementsByType(thumb1Btn, fresh.__rnStub.Text).find((el) => el.props.children === '1000044372.jpg');
+    assert.equal(nameTextEl.props.numberOfLines, 1);
+    assert.equal(nameTextEl.props.ellipsizeMode, 'middle');
 
-    // Single-image large thumbnail sizing (default 200x140, compact 168x120).
+    // Single-image and compact props never bring back 200x140 / 168x120 / 88x88 frames.
     const singleHarness = createHookHarness();
-    const singleWide = findOneByTestID(
-      singleHarness.render(ChatBubbleThumbnailItem, { ...thumbs[0].props, single: true, compact: false }),
-      'chat-bubble-image-thumb-img1',
-    );
-    assert.equal(singleWide.props.style[0].width, 200);
-    assert.equal(singleWide.props.style[0].height, 140);
-    const singleCompact = findOneByTestID(
-      singleHarness.render(ChatBubbleThumbnailItem, { ...thumbs[0].props, single: true, compact: true }),
-      'chat-bubble-image-thumb-img1',
-    );
-    assert.equal(singleCompact.props.style[0].width, 168);
-    assert.equal(singleCompact.props.style[0].height, 120);
+    for (const overrides of [{ single: true, compact: false }, { single: true, compact: true }, { single: false, compact: true }]) {
+      const chipBtn = findOneByTestID(
+        singleHarness.render(ChatBubbleThumbnailItem, { ...thumbs[0].props, ...overrides }),
+        'chat-bubble-image-thumb-img1',
+      );
+      const chipStyle = chipBtn.props.style({ pressed: false })[0];
+      assert.equal(chipStyle.width, undefined);
+      assert.equal(chipStyle.height, undefined);
+      assert.equal(chipBtn.props.style({ pressed: false })[0].paddingVertical, 5);
+      assert.equal(collectElementsByType(chipBtn, RNImage)[0].props.style.width, 22);
+    }
     singleHarness.unmount();
 
-    // Thumbnail 2 fails first load -> shows filename + retry chip -> retry refetches and renders image.
+    // Thumbnail 2 fails first load -> compact chip with 22x22 Image icon box + retry -> retry refetches.
     thumb2Harness.render(thumbs[1].type, thumbs[1].props);
     await settleImages();
     let thumb2Tree = thumb2Harness.render(thumbs[1].type, thumbs[1].props);
     assert.equal(findOneByTestID(thumb2Tree, 'chat-bubble-image-retry-img2') !== undefined, true);
-    assert.ok(collectTextValues(thumb2Tree).includes('second.png'), 'failed thumbnail shows fileName');
+    const placeholderBox = findOneByTestID(thumb2Tree, 'chat-bubble-image-placeholder-img2');
+    assert.equal(placeholderBox.props.style[0].width, 22);
+    assert.equal(placeholderBox.props.style[0].height, 22);
+    assert.ok(collectIconNames(placeholderBox).includes('Image'));
+    assert.ok(collectTextValues(thumb2Tree).includes('second.png'), 'failed thumbnail still shows fileName');
+    assert.ok(collectTextValues(thumb2Tree).includes('PNG'), 'failed thumbnail still shows PNG tag');
     findOneByTestID(thumb2Tree, 'chat-bubble-image-retry-img2').props.onPress();
     await settleImages();
     thumb2Tree = thumb2Harness.render(thumbs[1].type, thumbs[1].props);
@@ -1023,7 +1060,7 @@ test('user bubble renders image thumbnails, retry chip, and full Lightbox open/s
     assert.equal(typeof modals[0].props.onRequestClose, 'function');
     assert.equal(findOneByTestID(lbTree, 'chat-bubble-lightbox-root').props.style[1].backgroundColor, 'rgba(0, 0, 0, 0.88)');
     assert.ok(collectTextValues(lbTree).includes('1 / 2'), 'top bar shows 1 / N index counter');
-    assert.ok(collectTextValues(lbTree).includes('first.png'));
+    assert.ok(collectTextValues(lbTree).includes('1000044372.jpg'));
 
     let lbImages = collectElementsByType(lbTree, RNImage).filter((el) => el.props.testID === 'chat-bubble-lightbox-image');
     assert.equal(lbImages.length, 1);
@@ -1160,6 +1197,329 @@ test('pure-text user bubble renders no image slot output and assistant bubbles s
     fresh.resetChatBubbleImageCache();
   } finally {
     harness.unmount();
+    fresh.resetChatBubbleImageCache();
+    cleanup();
+  }
+});
+
+/* --------------- User bubble file attachments: matching, chips, preview modal --------------- */
+
+const metaAtt = (id, fileName, extra = {}) => ({
+  id,
+  kind: 'uploaded_file',
+  fileName,
+  mimeType: 'application/octet-stream',
+  size: 2048,
+  ...extra,
+});
+
+test('matchUserAttachments prioritizes messageId > clientMessageId > text and handles legacy entries', () => {
+  const entries = [
+    { messageId: 'm1', clientMessageId: 'cm-other', text: 'same', images: [], attachments: [metaAtt('by-msg', 'a.pdf')] },
+    { messageId: 'm2', clientMessageId: 'cm1', text: 'same', images: [], attachments: [metaAtt('by-client', 'b.md')] },
+    { messageId: 'm3', text: 'only-text', images: [], attachments: [metaAtt('by-text', 'c.zip')] },
+    { messageId: 'legacy', text: 'legacy', images: [metaImg('img-only')] },
+  ];
+  const matchAtt = chatBubble.matchUserAttachments;
+  assert.equal(typeof matchAtt, 'function');
+  assert.deepEqual(
+    matchAtt(entries, { messageId: 'm1', clientMessageId: 'cm1', text: 'only-text' }).map((a) => a.id),
+    ['by-msg'],
+  );
+  assert.deepEqual(
+    matchAtt(entries, { messageId: 'missing', clientMessageId: 'cm1', text: 'only-text' }).map((a) => a.id),
+    ['by-client'],
+  );
+  assert.deepEqual(
+    matchAtt(entries, { text: 'only-text' }).map((a) => a.id),
+    ['by-text'],
+  );
+  assert.deepEqual(matchAtt(entries, { messageId: 'legacy', text: 'x' }), []);
+  assert.deepEqual(matchAtt(entries, { messageId: 'nope', text: 'none' }), []);
+  assert.deepEqual(matchAtt(undefined, { text: 'only-text' }), []);
+});
+
+test('file attachment store caches ready previews, dedups in-flight loads, and retries errors', async () => {
+  const { createChatBubbleImageStore } = loadRenderableBubble().__images;
+  const store = createChatBubbleImageStore();
+  let calls = 0;
+  let badCalls = 0;
+  const invokeFile = async ({ agentId, attachmentId }) => {
+    calls += 1;
+    assert.equal(agentId, 'ag-1');
+    if (attachmentId === 'bad') {
+      badCalls += 1;
+      if (badCalls === 1) return { ok: false, reason: 'read-failed' };
+    }
+    return { ok: true, fileName: 'a.txt', mimeType: 'text/plain', size: 5, isBinary: false, content: 'hello' };
+  };
+
+  const [r1, r2] = await Promise.all([
+    store.ensureFilePreview('ag-1', 'a', invokeFile),
+    store.ensureFilePreview('ag-1', 'a', invokeFile),
+  ]);
+  assert.equal(r1.status, 'ready');
+  assert.equal(r2.status, 'ready');
+  assert.equal(calls, 1, 'in-flight requests are deduplicated');
+  await store.ensureFilePreview('ag-1', 'a', invokeFile);
+  assert.equal(calls, 1, 'ready preview served from lightweight cache');
+
+  const failed = await store.ensureFilePreview('ag-1', 'bad', invokeFile);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.reason, 'read-failed');
+  await store.ensureFilePreview('ag-1', 'bad', invokeFile);
+  assert.equal(calls, 2, 'error state does not auto-loop without force');
+  const retried = await store.retryFilePreview('ag-1', 'bad', invokeFile);
+  assert.equal(retried.status, 'ready');
+  assert.equal(calls, 3);
+});
+
+test('user bubble renders compact file chips beside image chips and opens text/binary/retry preview modals', async () => {
+  const fresh = loadRenderableBubble();
+  const {
+    ChatBubbleUserImages,
+    ChatBubbleThumbnailItem,
+    ChatBubbleAttachmentChip,
+    ChatBubbleFilePreviewModal,
+    pickAttachmentIcon,
+  } = fresh.__images;
+  const { Modal: RNModal, ScrollView: RNScrollView } = fresh.__rnStub;
+  const {
+    CHAT_BUBBLE_AGENT_IMAGES_RPC,
+    CHAT_BUBBLE_IMAGE_DATA_RPC,
+    CHAT_BUBBLE_FILE_PREVIEW_RPC,
+  } = require('../shared/chat-bubble-images-api.ts');
+
+  const files = {
+    'att-md': metaAtt('att-md', 'README.md', { mimeType: 'text/markdown', size: 12698 }),
+    'att-bin': metaAtt('att-bin', 'bundle.zip', { mimeType: 'application/zip', size: 1258291 }),
+    'att-flaky': metaAtt('att-flaky', 'data.json', { mimeType: 'application/json', size: 64 }),
+  };
+  const agentEntries = [
+    {
+      messageId: 'm-mix',
+      text: '混合附件',
+      images: [metaImg('img-mix', 'shot.jpg')],
+      attachments: [
+        files['att-md'],
+        files['att-bin'],
+        files['att-flaky'],
+        metaAtt('att-code', 'index.ts', { mimeType: 'text/typescript' }),
+        metaAtt('att-pdf', 'spec.pdf', { mimeType: 'application/pdf' }),
+        metaAtt('att-pr', 'getpaseo/paseo#123', { kind: 'external', label: 'PR' }),
+        metaAtt('att-raw', 'blob.cfg', {}),
+      ],
+    },
+    {
+      messageId: 'm-files-only',
+      text: '',
+      images: [],
+      attachments: [metaAtt('att-only', 'only.txt', { kind: 'text', label: '附言文本', mimeType: 'text/plain' })],
+    },
+  ];
+
+  const fileCalls = [];
+  let flakyAttempts = 0;
+  const rpcMock = async (contractOrName, input) => {
+    const name = typeof contractOrName === 'string' ? contractOrName : contractOrName.name;
+    if (name === CHAT_BUBBLE_AGENT_IMAGES_RPC) return { entries: agentEntries };
+    if (name === CHAT_BUBBLE_IMAGE_DATA_RPC) {
+      return { ok: true, dataUrl: 'data:image/jpeg;base64,JPG1', mimeType: 'image/jpeg', fileName: 'shot.jpg', size: 100 };
+    }
+    if (name === CHAT_BUBBLE_FILE_PREVIEW_RPC) {
+      fileCalls.push({ ...input });
+      if (input.attachmentId === 'att-md') {
+        return {
+          ok: true,
+          fileName: 'README.md',
+          mimeType: 'text/markdown',
+          size: 12698,
+          isBinary: false,
+          content: '# Heading\nfull markdown body',
+          truncated: true,
+        };
+      }
+      if (input.attachmentId === 'att-bin') {
+        return { ok: true, fileName: 'bundle.zip', mimeType: 'application/zip', size: 1258291, isBinary: true };
+      }
+      if (input.attachmentId === 'att-flaky') {
+        flakyAttempts += 1;
+        if (flakyAttempts === 1) return { ok: false, reason: 'read-failed' };
+        return { ok: true, fileName: 'data.json', mimeType: 'application/json', size: 64, isBinary: false, content: '{"ok":true}', truncated: false };
+      }
+      return { ok: false, reason: 'not-found' };
+    }
+    return { status: 'ready', values: { chatBubbles: true }, revision: 'r-att' };
+  };
+
+  const renderers = [];
+  const cleanup = fresh.contributeChatBubbles({
+    rpc: rpcMock,
+    addTimelineRenderer(renderer) { renderers.push(renderer); return () => {}; },
+    addTimelineTransformer() { return () => {}; },
+  });
+
+  const rootHarness = createHookHarness();
+  const modalHarness = createHookHarness();
+  const chipHarnesses = [];
+  const theme = {
+    colors: {
+      surface0: '#111', surface1: '#222', surface2: '#333', border: '#444',
+      foreground: '#fff', foregroundMuted: '#aaa', accent: '#0af', accentForeground: '#fff',
+      statusDanger: '#f00',
+    },
+    fontSize: { base: 14, sm: 12 },
+  };
+  try {
+    fresh.resetChatBubbleImageCache();
+    const mixProps = { agentId: 'agent-att', messageId: 'm-mix', text: '混合附件', theme, compact: true };
+    assert.equal(rootHarness.render(ChatBubbleUserImages, mixProps), null, 'no media before list loads');
+    await settleImages();
+    let tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    assert.notEqual(tree, null);
+
+    // Images + attachments live in the same compact wrapping row.
+    const chipsRow = findOneByTestID(tree, 'chat-bubble-media-chips');
+    assert.equal(chipsRow.props.style[0].flexDirection, 'row');
+    assert.equal(chipsRow.props.style[0].flexWrap, 'wrap');
+    assert.equal(chipsRow.props.style[0].gap, 6);
+    const imageItems = collectElementsByType(tree, ChatBubbleThumbnailItem);
+    const attachmentItems = collectElementsByType(tree, ChatBubbleAttachmentChip);
+    assert.equal(imageItems.length, 1);
+    assert.equal(attachmentItems.length, 7, 'all 7 attachment chips render');
+
+    // Verify icon selection, tag text, and surface1 chip container on each attachment chip.
+    const expected = {
+      'chat-bubble-attachment-chip-att-md': { icon: 'FileText', tag: 'MD' },
+      'chat-bubble-attachment-chip-att-bin': { icon: 'FileArchive', tag: 'ZIP' },
+      'chat-bubble-attachment-chip-att-flaky': { icon: 'FileCode', tag: 'JSON' },
+      'chat-bubble-attachment-chip-att-code': { icon: 'FileCode', tag: 'TS' },
+      'chat-bubble-attachment-chip-att-pdf': { icon: 'FileText', tag: 'PDF' },
+      'chat-bubble-attachment-chip-att-pr': { icon: 'Link', tag: 'PR' },
+      'chat-bubble-attachment-chip-att-raw': { icon: 'File', tag: 'CFG' },
+    };
+    for (const [testID, exp] of Object.entries(expected)) {
+      const harness = createHookHarness();
+      chipHarnesses.push(harness);
+      const item = attachmentItems.find((el) => el.props.meta && `chat-bubble-attachment-chip-${el.props.meta.id}` === testID);
+      const chipTree = harness.render(item.type, item.props);
+      const btn = findOneByTestID(chipTree, testID);
+      assert.deepEqual(collectIconNames(btn), [exp.icon], `${testID} icon`);
+      assert.ok(collectTextValues(btn).includes(exp.tag), `${testID} shows tag ${exp.tag}`);
+      const chipStyle = btn.props.style({ pressed: false });
+      assert.equal(chipStyle[0].flexDirection, 'row');
+      assert.equal(chipStyle[0].backgroundColor, undefined);
+      assert.equal(chipStyle[1].backgroundColor, '#222');
+      assert.equal(chipStyle[1].borderColor, '#444');
+    }
+    // pickAttachmentIcon unit checks for common mime-only cases.
+    assert.equal(pickAttachmentIcon(metaAtt('x', 'noext', { kind: 'text', mimeType: 'text/plain' })), 'FileText');
+
+    // 1. Text preview: open modal via attachment chip press, verify truncated text + copy + cache.
+    const mdItem = attachmentItems.find((el) => el.props.meta.id === 'att-md');
+    mdItem.props.onOpen();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    let modalEls = collectElementsByType(tree, ChatBubbleFilePreviewModal);
+    assert.equal(modalEls.length, 1, 'clicking file chip mounts ChatBubbleFilePreviewModal');
+    let modalTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+    assert.equal(collectElementsByType(modalTree, RNModal)[0].props.visible, true);
+    assert.equal(fileCalls.length, 1, 'opening modal triggers one file preview RPC');
+    await settleImages();
+    modalTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+
+    const modalEl = collectElementsByType(modalTree, RNModal)[0];
+    assert.equal(modalEl.props.transparent, true);
+    assert.equal(modalEl.props.animationType, 'fade');
+    assert.equal(modalEl.props.statusBarTranslucent, true);
+    assert.equal(typeof modalEl.props.onRequestClose, 'function');
+    const modalTexts = collectTextValues(modalTree);
+    assert.ok(modalTexts.some((t) => t.includes('README.md')), 'modal header shows fileName');
+    assert.ok(modalTexts.some((t) => t.includes('12.4 KB')), 'modal header shows formatted 12.4 KB size');
+    assert.ok(modalTexts.some((t) => t.includes('text/markdown')), 'modal header shows MIME');
+    assert.ok(modalTexts.some((t) => t.includes('MD')), 'modal header shows ext tag');
+    assert.equal(collectElementsByType(modalTree, RNScrollView).length, 1, 'text preview is scrollable');
+    assert.ok(modalTexts.includes('# Heading\nfull markdown body'), 'preview content rendered');
+    assert.equal(findOneByTestID(modalTree, 'chat-bubble-file-preview-truncated') !== undefined, true, 'truncation hint rendered');
+
+    const copyBtn = findOneByTestID(modalTree, 'chat-bubble-file-preview-copy');
+    await copyBtn.props.onPress();
+    await settleImages(2);
+    modalTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+    assert.deepEqual(fresh.__copiedTexts, ['# Heading\nfull markdown body'], 'copy button copies full text content');
+    assert.equal(findOneByTestID(modalTree, 'chat-bubble-file-preview-copied') !== undefined, true);
+
+    // Close modal via onRequestClose / close button, then reopen -> served from cache (no extra RPC).
+    findOneByTestID(modalTree, 'chat-bubble-file-preview-close').props.onPress();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    assert.equal(collectElementsByType(tree, ChatBubbleFilePreviewModal).length, 0, 'close button closes modal');
+    const callsBeforeReopen = fileCalls.filter((c) => c.attachmentId === 'att-md').length;
+    assert.equal(callsBeforeReopen, 1);
+    mdItem.props.onOpen();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    modalEls = collectElementsByType(tree, ChatBubbleFilePreviewModal);
+    modalTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+    assert.ok(collectTextValues(modalTree).includes('# Heading\nfull markdown body'), 'reopen shows cached text immediately');
+    assert.equal(fileCalls.filter((c) => c.attachmentId === 'att-md').length, 1, 'cache hit avoids refetching');
+    assert.ok(fileCalls[0].agentId === 'agent-att' && fileCalls[0].attachmentId === 'att-md', 'RPC receives { agentId, attachmentId }');
+
+    // 2. Binary file detail card (no copy button, shows size / MIME / binary hint).
+    modalEls[0].props.onClose();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    attachmentItems.find((el) => el.props.meta.id === 'att-bin').props.onOpen();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    modalEls = collectElementsByType(tree, ChatBubbleFilePreviewModal);
+    modalHarness.render(modalEls[0].type, modalEls[0].props);
+    await settleImages();
+    const binTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+    assert.equal(findOneByTestID(binTree, 'chat-bubble-file-preview-binary') !== undefined, true, 'binary info card rendered');
+    const binTexts = collectTextValues(binTree);
+    assert.ok(binTexts.some((t) => t.includes('application/zip')));
+    assert.ok(binTexts.some((t) => t.includes('1.2 MB')));
+    assert.ok(binTexts.includes('timeline.chatBubble.filePreviewBinaryHint'));
+    assert.equal(findByTestID(binTree, 'chat-bubble-file-preview-copy').length, 0, 'binary preview has no text copy button');
+    assert.equal(findByTestID(binTree, 'chat-bubble-file-preview-truncated').length, 0);
+
+    // 3. Error state + manual retry recovers and shows text content.
+    modalEls[0].props.onClose();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    attachmentItems.find((el) => el.props.meta.id === 'att-flaky').props.onOpen();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+    modalEls = collectElementsByType(tree, ChatBubbleFilePreviewModal);
+    modalHarness.render(modalEls[0].type, modalEls[0].props);
+    await settleImages();
+    let errTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+    assert.ok(collectTextValues(errTree).includes('timeline.chatBubble.filePreviewLoadFailed'), 'read-failed reason shows load failed message');
+    const retryBtn = findOneByTestID(errTree, 'chat-bubble-file-preview-retry');
+    retryBtn.props.onPress();
+    await settleImages();
+    errTree = modalHarness.render(modalEls[0].type, modalEls[0].props);
+    assert.equal(flakyAttempts, 2, 'retry issued a second preview RPC');
+    assert.ok(collectTextValues(errTree).includes('{"ok":true}'), 'retry success renders file text');
+    assert.equal(findByTestID(errTree, 'chat-bubble-file-preview-truncated').length, 0, 'non-truncated file has no truncation hint');
+
+    // 4. Attachment-only message with empty text still renders compact chips (marginBottom 0).
+    const onlyHarness = createHookHarness();
+    chipHarnesses.push(onlyHarness);
+    const onlyProps = { agentId: 'agent-att', messageId: 'm-files-only', text: '', theme, compact: true };
+    onlyHarness.render(ChatBubbleUserImages, onlyProps);
+    await settleImages();
+    const onlyTree = onlyHarness.render(ChatBubbleUserImages, onlyProps);
+    assert.notEqual(onlyTree, null, 'attachments-only bubble renders chips');
+    const onlyRow = findOneByTestID(onlyTree, 'chat-bubble-media-chips');
+    assert.equal(onlyRow.props.style[1].marginBottom, 0);
+    assert.equal(collectElementsByType(onlyTree, ChatBubbleAttachmentChip).length, 1);
+
+    // 5. Unmatched / pure text bubble returns null (zero footprint).
+    const plainHarness = createHookHarness();
+    chipHarnesses.push(plainHarness);
+    const plainOut = plainHarness.render(ChatBubbleUserImages, {
+      agentId: 'agent-att', messageId: 'no-such-message', text: '完全无关的文字', theme, compact: false,
+    });
+    assert.equal(plainOut, null, 'no images and no attachments -> null');
+  } finally {
+    for (const h of [...chipHarnesses, rootHarness, modalHarness]) {
+      try { h.unmount(); } catch { /* already unmounted */ }
+    }
     fresh.resetChatBubbleImageCache();
     cleanup();
   }
