@@ -735,6 +735,7 @@ export function ChatBubbleUserImages({
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [openAttachment, setOpenAttachment] = useState<ChatBubbleAttachmentMeta | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     if (!agentId) return;
@@ -761,41 +762,67 @@ export function ChatBubbleUserImages({
 
   const images = media.images;
   const attachments = media.attachments;
-  if ((images.length === 0 && attachments.length === 0) || !agentId) return null;
+  const totalCount = images.length + attachments.length;
+  if (totalCount === 0 || !agentId) return null;
 
   const hasText = typeof text === "string" && text.length > 0;
+  const renderChips = () => [
+    ...images.map((meta, index) => (
+      <ChatBubbleThumbnailItem
+        key={meta.id || `img-${index}`}
+        agentId={agentId}
+        meta={meta}
+        theme={theme}
+        retryLabel={t("timeline.chatBubble.imageRetry")}
+        loadFailedLabel={t("timeline.chatBubble.imageLoadFailed")}
+        openLabel={t("timeline.chatBubble.openImage")}
+        onOpen={() => setViewerIndex(index)}
+        onRetry={(imageId) => {
+          void defaultImageStore.retryImageData(agentId, imageId, invokeData);
+        }}
+      />
+    )),
+    ...attachments.map((meta, index) => (
+      <ChatBubbleAttachmentChip
+        key={meta.id || `att-${index}`}
+        meta={meta}
+        theme={theme}
+        openLabel={t("timeline.chatBubble.fileOpen")}
+        onOpen={() => setOpenAttachment(meta)}
+      />
+    )),
+  ];
 
   return (
     <View style={styles.imagesRoot}>
-      <View
-        testID="chat-bubble-media-chips"
-        style={[styles.chipsRow, { marginBottom: hasText ? 6 : 0 }]}
-      >
-        {images.map((meta, index) => (
-          <ChatBubbleThumbnailItem
-            key={meta.id || `img-${index}`}
+      {totalCount === 1 ? (
+        <View
+          testID="chat-bubble-media-chips"
+          style={[styles.chipsRow, { marginBottom: hasText ? 6 : 0 }]}
+        >
+          {renderChips()}
+        </View>
+      ) : (
+        <View style={[styles.summarySection, { marginBottom: hasText ? 6 : 0 }]}>
+          <ChatBubbleMediaSummaryChip
             agentId={agentId}
-            meta={meta}
+            images={images}
+            attachments={attachments}
+            expanded={expanded}
+            onToggle={() => setExpanded((value) => !value)}
             theme={theme}
-            retryLabel={t("timeline.chatBubble.imageRetry")}
-            loadFailedLabel={t("timeline.chatBubble.imageLoadFailed")}
-            openLabel={t("timeline.chatBubble.openImage")}
-            onOpen={() => setViewerIndex(index)}
-            onRetry={(imageId) => {
-              void defaultImageStore.retryImageData(agentId, imageId, invokeData);
-            }}
+            invokeData={invokeData}
           />
-        ))}
-        {attachments.map((meta, index) => (
-          <ChatBubbleAttachmentChip
-            key={meta.id || `att-${index}`}
-            meta={meta}
-            theme={theme}
-            openLabel={t("timeline.chatBubble.fileOpen")}
-            onOpen={() => setOpenAttachment(meta)}
-          />
-        ))}
-      </View>
+          {expanded ? (
+            <View
+              testID="chat-bubble-media-chips"
+              style={[styles.chipsRow, styles.expandedChipsRow]}
+            >
+              {renderChips()}
+            </View>
+          ) : null}
+        </View>
+      )}
       {viewerIndex !== null && images.length > 0 ? (
         <ChatBubbleImageLightbox
           open={true}
@@ -816,6 +843,143 @@ export function ChatBubbleUserImages({
         />
       ) : null}
     </View>
+  );
+}
+
+type MediaStackItem =
+  | { kind: "image"; meta: ChatBubbleImageMeta }
+  | { kind: "file"; meta: ChatBubbleAttachmentMeta };
+
+export function ChatBubbleStackImageThumb({
+  agentId,
+  imageId,
+  theme,
+  invokeData,
+}: {
+  agentId: string;
+  imageId: string;
+  theme: Theme;
+  invokeData: DataRpcInvoker | null;
+}) {
+  const getImageSnapshot = useCallback(
+    () => defaultImageStore.getImageState(agentId, imageId),
+    [agentId, imageId],
+  );
+  const imageState = useSyncExternalStore(
+    defaultImageStore.subscribe,
+    getImageSnapshot,
+    getImageSnapshot,
+  );
+
+  useEffect(() => {
+    if (!invokeData || !imageId) return;
+    void defaultImageStore.ensureImageData(agentId, imageId, invokeData);
+  }, [agentId, imageId, invokeData]);
+
+  if (imageState.status === "ready") {
+    return (
+      <Image
+        source={{ uri: imageState.dataUrl }}
+        resizeMode="cover"
+        style={styles.stackThumbImage}
+      />
+    );
+  }
+  return <Icon name="Image" size={12} color={theme.colors.foregroundMuted} />;
+}
+
+export function ChatBubbleMediaSummaryChip({
+  agentId,
+  images,
+  attachments,
+  expanded,
+  onToggle,
+  theme,
+  invokeData,
+}: {
+  agentId: string;
+  images: ChatBubbleImageMeta[];
+  attachments: ChatBubbleAttachmentMeta[];
+  expanded: boolean;
+  onToggle: () => void;
+  theme: Theme;
+  invokeData: DataRpcInvoker | null;
+}) {
+  const { t } = useTranslation();
+  const totalCount = images.length + attachments.length;
+  const stackItems: MediaStackItem[] = [
+    ...images.map((meta): MediaStackItem => ({ kind: "image", meta })),
+    ...attachments.map((meta): MediaStackItem => ({ kind: "file", meta })),
+  ].slice(0, 3);
+
+  const countLabel = t("timeline.chatBubble.attachmentsCount", { count: totalCount });
+  let subtitleLabel: string;
+  if (attachments.length === 0) {
+    subtitleLabel = t("timeline.chatBubble.imagesCount", { count: images.length });
+  } else if (images.length === 0) {
+    subtitleLabel = t("timeline.chatBubble.filesCount", { count: attachments.length });
+  } else {
+    subtitleLabel = `${t("timeline.chatBubble.imagesCount", { count: images.length })} · ${t(
+      "timeline.chatBubble.filesCount",
+      { count: attachments.length },
+    )}`;
+  }
+
+  return (
+    <Pressable
+      testID="chat-bubble-media-summary"
+      accessibilityRole="button"
+      accessibilityLabel={
+        expanded
+          ? t("timeline.chatBubble.attachmentsCollapse")
+          : t("timeline.chatBubble.attachmentsExpand")
+      }
+      accessibilityState={{ expanded }}
+      onPress={onToggle}
+      style={({ pressed }: { pressed: boolean }) => [
+        styles.mediaChip,
+        {
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          opacity: pressed ? 0.75 : 1,
+        },
+      ]}
+    >
+      <View testID="chat-bubble-media-summary-stack" style={styles.stackRow}>
+        {stackItems.map((item, index) => (
+          <View
+            key={item.meta.id || `stack-${index}`}
+            testID={`chat-bubble-media-stack-item-${index}`}
+            style={[
+              styles.stackItem,
+              { backgroundColor: theme.colors.surface2 },
+              index > 0 ? styles.stackItemOverlap : null,
+              index > 0 ? { borderColor: theme.colors.surface1 } : null,
+            ]}
+          >
+            {item.kind === "image" ? (
+              <ChatBubbleStackImageThumb
+                agentId={agentId}
+                imageId={item.meta.id}
+                theme={theme}
+                invokeData={invokeData}
+              />
+            ) : (
+              <Icon name={pickAttachmentIcon(item.meta)} size={12} color={theme.colors.foregroundMuted} />
+            )}
+          </View>
+        ))}
+      </View>
+      <View style={styles.summaryTextColumn}>
+        <Text numberOfLines={1} style={[styles.summaryTitle, { color: theme.colors.foreground }]}>
+          {countLabel}
+        </Text>
+        <Text numberOfLines={1} style={[styles.summarySubtitle, { color: theme.colors.foregroundMuted }]}>
+          {subtitleLabel}
+        </Text>
+      </View>
+      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={theme.colors.foregroundMuted} />
+    </Pressable>
   );
 }
 
@@ -1443,13 +1607,57 @@ export function ChatBubbleImageLightbox({
 
 const styles = StyleSheet.create({
   imagesRoot: {
-    alignSelf: "flex-end",
+    alignSelf: "flex-start",
+    alignItems: "flex-start",
+    maxWidth: "100%",
+  },
+  summarySection: {
+    alignSelf: "flex-start",
+    alignItems: "flex-start",
     maxWidth: "100%",
   },
   chipsRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 6,
+    justifyContent: "flex-start",
+    alignItems: "flex-start",
+  },
+  expandedChipsRow: {
+    marginTop: 6,
+  },
+  stackRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 0,
+  },
+  stackItem: {
+    width: 22,
+    height: 22,
+    borderRadius: 4,
+    alignItems: "center",
+    justifyContent: "center",
+    overflow: "hidden",
+  },
+  stackItemOverlap: {
+    marginLeft: -8,
+    borderWidth: 1.5,
+  },
+  stackThumbImage: {
+    width: "100%",
+    height: "100%",
+  },
+  summaryTextColumn: {
+    alignItems: "flex-start",
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  summaryTitle: {
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  summarySubtitle: {
+    fontSize: 11.5,
   },
   mediaChip: {
     flexDirection: "row",

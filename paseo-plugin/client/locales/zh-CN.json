@@ -93,7 +93,12 @@
       "filePreviewNotFound": "文件不存在或已过期",
       "filePreviewBinaryHint": "二进制文件不支持纯文本预览。",
       "filePreviewTruncated": "预览内容已截断，仅显示部分文件内容。",
-      "fileCopyContent": "复制内容"
+      "fileCopyContent": "复制内容",
+      "attachmentsCount": "{{count}} 个附件",
+      "imagesCount": "{{count}} 张图片",
+      "filesCount": "{{count}} 个文件",
+      "attachmentsExpand": "展开附件列表",
+      "attachmentsCollapse": "收起附件列表"
     },
     "subagentPanel": {
       "title": "子代理",

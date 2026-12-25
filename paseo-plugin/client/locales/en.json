@@ -94,7 +94,12 @@
       "filePreviewNotFound": "File not found or expired",
       "filePreviewBinaryHint": "Binary file — plain text preview is not supported.",
       "filePreviewTruncated": "Preview is truncated; showing only part of the file.",
-      "fileCopyContent": "Copy content"
+      "fileCopyContent": "Copy content",
+      "attachmentsCount": "{{count}} attachments",
+      "imagesCount": "{{count}} images",
+      "filesCount": "{{count}} files",
+      "attachmentsExpand": "Expand attachments",
+      "attachmentsCollapse": "Collapse attachments"
     },
     "subagentPanel": {
       "title": "Sub-agents",

@@ -398,10 +398,12 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     maxWidth: "100%",
     flexShrink: 1,
+    alignItems: "flex-start",
   },
   text: {
     fontSize: 14,
     lineHeight: 21,
+    textAlign: "left",
   },
   segments: {
     gap: 8,

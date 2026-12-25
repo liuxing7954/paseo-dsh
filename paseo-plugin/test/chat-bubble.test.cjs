@@ -524,7 +524,7 @@ function loadRenderableBubble(rnOverrides) {
     i18nMod.setLanguageOverride('en');
     const mod = require('../client/chat-bubble.tsx');
     const images = require('../client/chat-bubble-images.tsx');
-    return { ...mod, __images: images, __rnStub: rnStub, __copiedTexts: copiedTexts };
+    return { ...mod, __images: images, __rnStub: rnStub, __copiedTexts: copiedTexts, __i18n: i18nMod };
   } finally {
     Module._load = originalLoad;
     if (savedI18n) require.cache[i18nPath] = savedI18n;
@@ -712,6 +712,29 @@ const metaImg = (id, fileName = `${id}.png`, size = 1024) => ({
   size,
 });
 
+function flattenStyle(style) {
+  if (!style) return {};
+  if (Array.isArray(style)) {
+    return style.reduce((acc, item) => Object.assign(acc, flattenStyle(item)), {});
+  }
+  return typeof style === 'object' ? style : {};
+}
+
+function findBubbleContainer(node) {
+  if (node == null || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findBubbleContainer(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  const flat = flattenStyle(node.props && node.props.style);
+  if (flat && flat.borderRadius === 14 && flat.paddingHorizontal === 12) return node;
+  if (node.props && node.props.children) return findBubbleContainer(node.props.children);
+  return null;
+}
+
 test('matchUserImages prioritizes messageId over clientMessageId over exact text', () => {
   const entries = [
     { messageId: 'm1', clientMessageId: 'cm1-other', text: 'same', images: [metaImg('by-msg')] },
@@ -853,7 +876,12 @@ test('contributeChatBubbles binds client.rpc by reference count and releases it 
 
 test('user bubble renders 22x22 compact image chips with ext tags, retry, and full Lightbox preview', async () => {
   const fresh = loadRenderableBubble();
-  const { ChatBubbleUserImages, ChatBubbleThumbnailItem, ChatBubbleImageLightbox } = fresh.__images;
+  const {
+    ChatBubbleUserImages,
+    ChatBubbleThumbnailItem,
+    ChatBubbleImageLightbox,
+    ChatBubbleMediaSummaryChip,
+  } = fresh.__images;
   const { Image: RNImage, Modal: RNModal, ScrollView: RNScrollView } = fresh.__rnStub;
   const freshModulePath = require.resolve('../client/chat-bubble-images.tsx');
   const {
@@ -939,6 +967,13 @@ test('user bubble renders 22x22 compact image chips with ext tags, retry, and fu
     assert.equal(userImageSlots.length, 1, 'user bubble row renders ChatBubbleUserImages inside bubble');
     assert.equal(userImageSlots[0].props.messageId, 'm-pics');
     assert.equal(userImageSlots[0].props.clientMessageId, 'cm-pics');
+    const bubbleContainer = findBubbleContainer(rowTree);
+    assert.ok(bubbleContainer, 'bubble container found');
+    assert.equal(
+      flattenStyle(bubbleContainer.props.style).alignItems,
+      'flex-start',
+      'bubble aligns its children to the left',
+    );
 
     // Assistant bubble never renders image slots.
     const asstInnerFn = Guarded({
@@ -965,15 +1000,30 @@ test('user bubble renders 22x22 compact image chips with ext tags, retry, and fu
     userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
     assert.notEqual(userImagesTree, null);
     assert.equal(listCalls, 1, 'mounted bubble deduplicated list request via binder client.rpc');
-    const thumbs = collectElementsByType(userImagesTree, ChatBubbleThumbnailItem);
-    assert.equal(thumbs.length, 2, 'two matched images render two thumbnail items');
+    assert.equal(
+      flattenStyle(userImagesTree.props.style).alignSelf,
+      'flex-start',
+      'imagesRoot aligns bubble media to the start',
+    );
+    assert.equal(collectElementsByType(userImagesTree, ChatBubbleThumbnailItem).length, 0, '2 images collapse into summary by default');
 
-    // Shared chips row layout.
+    const summarySlot = collectElementsByType(userImagesTree, ChatBubbleMediaSummaryChip)[0];
+    summarySlot.props.onToggle();
+    userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    const thumbs = collectElementsByType(userImagesTree, ChatBubbleThumbnailItem);
+    assert.equal(thumbs.length, 2, 'expanding the summary renders both matched thumbnail items');
+
+    // Shared chips row layout (expanded list).
     const chipsRow = findOneByTestID(userImagesTree, 'chat-bubble-media-chips');
-    assert.equal(chipsRow.props.style[0].flexDirection, 'row');
-    assert.equal(chipsRow.props.style[0].flexWrap, 'wrap');
-    assert.equal(chipsRow.props.style[0].gap, 6);
-    assert.equal(chipsRow.props.style[1].marginBottom, 6, 'hasText -> 6px bottom margin');
+    const chipsRowFlat = flattenStyle(chipsRow.props.style);
+    assert.equal(chipsRowFlat.flexDirection, 'row');
+    assert.equal(chipsRowFlat.flexWrap, 'wrap');
+    assert.equal(chipsRowFlat.gap, 6);
+    assert.equal(chipsRowFlat.justifyContent, 'flex-start');
+    assert.equal(chipsRowFlat.alignItems, 'flex-start');
+    assert.equal(chipsRowFlat.marginTop, 6, 'expanded list sits 6px below summary chip');
+    const summarySectionFlat = flattenStyle(userImagesTree.props.children[0].props.style);
+    assert.equal(summarySectionFlat.marginBottom, 6, 'hasText -> 6px bottom margin on media section');
 
     // Image chip 1 loads its bytes and renders a compact 22x22 cover thumbnail + filename + JPG tag.
     let thumb1Tree = thumb1Harness.render(thumbs[0].type, thumbs[0].props);
@@ -1281,6 +1331,7 @@ test('user bubble renders compact file chips beside image chips and opens text/b
     ChatBubbleThumbnailItem,
     ChatBubbleAttachmentChip,
     ChatBubbleFilePreviewModal,
+    ChatBubbleMediaSummaryChip,
     pickAttachmentIcon,
   } = fresh.__images;
   const { Modal: RNModal, ScrollView: RNScrollView } = fresh.__rnStub;
@@ -1378,11 +1429,22 @@ test('user bubble renders compact file chips beside image chips and opens text/b
     let tree = rootHarness.render(ChatBubbleUserImages, mixProps);
     assert.notEqual(tree, null);
 
-    // Images + attachments live in the same compact wrapping row.
+    // 1 image + 7 files -> summary chip collapsed by default; expand to reveal all chips.
+    const mixSummarySlot = collectElementsByType(tree, ChatBubbleMediaSummaryChip)[0];
+    assert.ok(mixSummarySlot, 'mixed attachments render summary chip');
+    assert.equal(collectElementsByType(tree, ChatBubbleAttachmentChip).length, 0);
+    mixSummarySlot.props.onToggle();
+    tree = rootHarness.render(ChatBubbleUserImages, mixProps);
+
+    // Expanded images + attachments live in the same compact left-aligned wrapping row.
     const chipsRow = findOneByTestID(tree, 'chat-bubble-media-chips');
-    assert.equal(chipsRow.props.style[0].flexDirection, 'row');
-    assert.equal(chipsRow.props.style[0].flexWrap, 'wrap');
-    assert.equal(chipsRow.props.style[0].gap, 6);
+    const chipsRowFlat = flattenStyle(chipsRow.props.style);
+    assert.equal(chipsRowFlat.flexDirection, 'row');
+    assert.equal(chipsRowFlat.flexWrap, 'wrap');
+    assert.equal(chipsRowFlat.gap, 6);
+    assert.equal(chipsRowFlat.justifyContent, 'flex-start');
+    assert.equal(chipsRowFlat.alignItems, 'flex-start');
+    assert.equal(chipsRowFlat.marginTop, 6);
     const imageItems = collectElementsByType(tree, ChatBubbleThumbnailItem);
     const attachmentItems = collectElementsByType(tree, ChatBubbleAttachmentChip);
     assert.equal(imageItems.length, 1);
@@ -1508,6 +1570,7 @@ test('user bubble renders compact file chips beside image chips and opens text/b
     const onlyRow = findOneByTestID(onlyTree, 'chat-bubble-media-chips');
     assert.equal(onlyRow.props.style[1].marginBottom, 0);
     assert.equal(collectElementsByType(onlyTree, ChatBubbleAttachmentChip).length, 1);
+    assert.equal(collectElementsByType(onlyTree, ChatBubbleMediaSummaryChip).length, 0, 'single file never shows summary chip');
 
     // 5. Unmatched / pure text bubble returns null (zero footprint).
     const plainHarness = createHookHarness();
@@ -1519,6 +1582,267 @@ test('user bubble renders compact file chips beside image chips and opens text/b
   } finally {
     for (const h of [...chipHarnesses, rootHarness, modalHarness]) {
       try { h.unmount(); } catch { /* already unmounted */ }
+    }
+    fresh.resetChatBubbleImageCache();
+    cleanup();
+  }
+});
+
+test('bubble media summary chip folds 2+ attachments with stacked previews, left alignment, and bilingual counts', async () => {
+  const fresh = loadRenderableBubble();
+  const {
+    ChatBubbleUserImages,
+    ChatBubbleThumbnailItem,
+    ChatBubbleAttachmentChip,
+    ChatBubbleMediaSummaryChip,
+    ChatBubbleStackImageThumb,
+    ChatBubbleImageLightbox,
+  } = fresh.__images;
+  const { Image: RNImage, Modal: RNModal } = fresh.__rnStub;
+  const {
+    CHAT_BUBBLE_AGENT_IMAGES_RPC,
+    CHAT_BUBBLE_IMAGE_DATA_RPC,
+    CHAT_BUBBLE_FILE_PREVIEW_RPC,
+  } = require('../shared/chat-bubble-images-api.ts');
+
+  const agentEntries = [
+    {
+      messageId: 'm-1img',
+      text: 'one image',
+      images: [metaImg('single-img', 'single.png')],
+      attachments: [],
+    },
+    {
+      messageId: 'm-1file',
+      text: 'one file',
+      images: [],
+      attachments: [metaAtt('single-att', 'readme.md', { mimeType: 'text/markdown' })],
+    },
+    {
+      messageId: 'm-3img',
+      text: 'three images',
+      images: [metaImg('a1', 'a1.png'), metaImg('a2', 'a2.png'), metaImg('a3', 'a3.png'), metaImg('a4', 'a4.png')],
+      attachments: [],
+    },
+    {
+      messageId: 'm-mixed',
+      text: 'two images one file',
+      images: [metaImg('m1', 'm1.png'), metaImg('m2', 'm2.png')],
+      attachments: [metaAtt('doc1', 'notes.md', { mimeType: 'text/markdown' })],
+    },
+    {
+      messageId: 'm-2files',
+      text: 'two files',
+      images: [],
+      attachments: [metaAtt('f1', 'one.txt'), metaAtt('f2', 'two.pdf')],
+    },
+  ];
+
+  const imageDataCalls = [];
+  const rpcMock = async (contractOrName, input) => {
+    const name = typeof contractOrName === 'string' ? contractOrName : contractOrName.name;
+    if (name === CHAT_BUBBLE_AGENT_IMAGES_RPC) return { entries: agentEntries };
+    if (name === CHAT_BUBBLE_IMAGE_DATA_RPC) {
+      imageDataCalls.push(input.imageId);
+      return { ok: true, dataUrl: `data:image/png;base64,${input.imageId}`, mimeType: 'image/png', fileName: `${input.imageId}.png`, size: 128 };
+    }
+    if (name === CHAT_BUBBLE_FILE_PREVIEW_RPC) {
+      return { ok: true, fileName: 'notes.md', mimeType: 'text/markdown', size: 4, isBinary: false, content: 'note' };
+    }
+    return { status: 'ready', values: { chatBubbles: true }, revision: 'r-summary' };
+  };
+
+  const cleanup = fresh.contributeChatBubbles({
+    rpc: rpcMock,
+    addTimelineRenderer() { return () => {}; },
+    addTimelineTransformer() { return () => {}; },
+  });
+
+  const theme = {
+    colors: {
+      surface0: '#111', surface1: '#222', surface2: '#333', border: '#444',
+      foreground: '#fff', foregroundMuted: '#aaa', accent: '#0af', accentForeground: '#fff',
+      statusDanger: '#f00',
+    },
+    fontSize: { base: 14, sm: 12 },
+  };
+  const allHarnesses = [];
+  const makeHarness = () => {
+    const h = createHookHarness();
+    allHarnesses.push(h);
+    return h;
+  };
+  const renderMedia = (harness, messageId, text) =>
+    harness.render(ChatBubbleUserImages, { agentId: 'agent-summary', messageId, text, theme, compact: false });
+
+  const messagesMod = require('../client/messages.ts');
+  const savedResources = messagesMod.messages.resources;
+  try {
+    messagesMod.messages.resources = {
+      en: require('../client/locales/en.json'),
+      'zh-CN': require('../client/locales/zh-CN.json'),
+    };
+    fresh.resetChatBubbleImageCache();
+    fresh.__i18n.setLanguageOverride('en');
+
+    // Warm up list cache once.
+    const warmHarness = makeHarness();
+    renderMedia(warmHarness, 'm-1img', 'one image');
+    await settleImages();
+
+    // 1. Single image and single file render their direct chip without summary, left aligned.
+    const singleImgTree = renderMedia(makeHarness(), 'm-1img', 'one image');
+    assert.equal(collectElementsByType(singleImgTree, ChatBubbleMediaSummaryChip).length, 0, '1 image has no summary chip');
+    assert.equal(collectElementsByType(singleImgTree, ChatBubbleThumbnailItem).length, 1);
+    assert.equal(findByTestID(singleImgTree, 'chat-bubble-media-summary').length, 0);
+    const rootFlat = flattenStyle(singleImgTree.props.style);
+    assert.equal(rootFlat.alignSelf, 'flex-start');
+    assert.equal(rootFlat.alignItems, 'flex-start');
+    assert.equal(rootFlat.maxWidth, '100%');
+    const singleRowFlat = flattenStyle(findOneByTestID(singleImgTree, 'chat-bubble-media-chips').props.style);
+    assert.equal(singleRowFlat.justifyContent, 'flex-start');
+    assert.equal(singleRowFlat.alignItems, 'flex-start');
+
+    const singleFileTree = renderMedia(makeHarness(), 'm-1file', 'one file');
+    assert.equal(collectElementsByType(singleFileTree, ChatBubbleMediaSummaryChip).length, 0, '1 file has no summary chip');
+    assert.equal(collectElementsByType(singleFileTree, ChatBubbleAttachmentChip).length, 1);
+    assert.equal(findByTestID(singleFileTree, 'chat-bubble-media-summary').length, 0);
+
+    // 2. Multi-image (4 images -> 3 stacked previews max) summary, stacking, preloaded thumbs, bilingual labels.
+    const threeHarness = makeHarness();
+    const summaryHarness = makeHarness();
+    const stackHarnesses = [makeHarness(), makeHarness(), makeHarness()];
+    const lbHarness = makeHarness();
+    let tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    assert.equal(collectElementsByType(tree, ChatBubbleThumbnailItem).length, 0, 'collapsed by default');
+    const summarySlotOf = (t) => collectElementsByType(t, ChatBubbleMediaSummaryChip)[0];
+    const renderSummary = (slot) => summaryHarness.render(slot.type, slot.props);
+    const renderStacks = (summaryTree) => {
+      const thumbs = collectElementsByType(summaryTree, ChatBubbleStackImageThumb);
+      return thumbs.map((el, i) => stackHarnesses[i].render(el.type, el.props));
+    };
+
+    imageDataCalls.length = 0;
+    let summaryTree = renderSummary(summarySlotOf(tree));
+    let summaryBtn = findOneByTestID(summaryTree, 'chat-bubble-media-summary');
+    assert.equal(summaryBtn.props.accessibilityState.expanded, false);
+    assert.equal(summaryBtn.props.accessibilityLabel, 'Expand attachments');
+    assert.ok(collectIconNames(summaryTree).includes('ChevronDown'), 'collapsed chevron');
+    assert.ok(!collectIconNames(summaryTree).includes('ChevronUp'));
+    assert.ok(collectTextValues(summaryTree).includes('4 attachments'), 'total count label');
+    assert.ok(collectTextValues(summaryTree).includes('4 images'), 'images subtitle label');
+
+    for (const [index, margin] of [[0, undefined], [1, -8], [2, -8]]) {
+      const box = findOneByTestID(summaryTree, `chat-bubble-media-stack-item-${index}`);
+      const st = flattenStyle(box.props.style);
+      assert.equal(st.width, 22);
+      assert.equal(st.height, 22);
+      assert.equal(st.borderRadius, 4);
+      assert.equal(st.marginLeft, margin);
+      if (index > 0) {
+        assert.equal(st.borderWidth, 1.5);
+        assert.equal(st.borderColor, theme.colors.surface1);
+      }
+    }
+    assert.equal(findByTestID(summaryTree, 'chat-bubble-media-stack-item-3').length, 0, 'at most 3 stacked items');
+
+    // Collapsed stack thumbnails automatically trigger ensureImageData and display real thumbnails.
+    renderStacks(summaryTree);
+    await settleImages();
+    tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    summaryTree = renderSummary(summarySlotOf(tree));
+    assert.deepEqual([...new Set(imageDataCalls)].sort(), ['a1', 'a2', 'a3'], 'first 3 stacked images preloaded while collapsed');
+    const stackTrees = renderStacks(summaryTree);
+    for (const stTree of stackTrees) {
+      assert.equal(collectElementsByType(stTree, RNImage).length, 1, 'stacked thumb shows loaded image');
+    }
+
+    // Chinese catalog labels on the same component.
+    fresh.__i18n.setLanguageOverride('zh-CN');
+    tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    summaryTree = renderSummary(summarySlotOf(tree));
+    assert.ok(collectTextValues(summaryTree).includes('4 个附件'), 'zh attachmentsCount');
+    assert.ok(collectTextValues(summaryTree).includes('4 张图片'), 'zh imagesCount');
+    summaryBtn = findOneByTestID(summaryTree, 'chat-bubble-media-summary');
+    assert.equal(summaryBtn.props.accessibilityLabel, '展开附件列表');
+
+    // Expand via summary Pressable press -> renders individual image chips and ChevronUp.
+    summaryBtn.props.onPress();
+    tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    summaryTree = renderSummary(summarySlotOf(tree));
+    assert.equal(collectElementsByType(tree, ChatBubbleThumbnailItem).length, 4, 'expanded shows all 4 single image chips');
+    assert.ok(collectIconNames(summaryTree).includes('ChevronUp'));
+    assert.ok(!collectIconNames(summaryTree).includes('ChevronDown'));
+    assert.equal(findOneByTestID(summaryTree, 'chat-bubble-media-summary').props.accessibilityState.expanded, true);
+    const expandedRow = findOneByTestID(tree, 'chat-bubble-media-chips');
+    const expandedFlat = flattenStyle(expandedRow.props.style);
+    assert.equal(expandedFlat.marginTop, 6);
+    assert.equal(expandedFlat.flexDirection, 'row');
+    assert.equal(expandedFlat.flexWrap, 'wrap');
+    assert.equal(expandedFlat.gap, 6);
+    assert.equal(expandedFlat.justifyContent, 'flex-start');
+
+    // Pressing a single image chip opens Lightbox on that image and supports paging.
+    const expandedThumbs = collectElementsByType(tree, ChatBubbleThumbnailItem);
+    const secondChipHarness = makeHarness();
+    const secondChipTree = secondChipHarness.render(expandedThumbs[1].type, expandedThumbs[1].props);
+    findOneByTestID(secondChipTree, 'chat-bubble-image-thumb-a2').props.onPress();
+    tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    let lbEls = collectElementsByType(tree, ChatBubbleImageLightbox);
+    assert.equal(lbEls.length, 1, 'clicking expanded chip opens Lightbox');
+    assert.equal(lbEls[0].props.initialIndex, 1);
+    let lbTree = lbHarness.render(lbEls[0].type, lbEls[0].props);
+    await settleImages();
+    lbTree = lbHarness.render(lbEls[0].type, lbEls[0].props);
+    assert.ok(collectTextValues(lbTree).includes('2 / 4'), 'Lightbox opens on second image');
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-next').props.onPress();
+    lbTree = lbHarness.render(lbEls[0].type, lbEls[0].props);
+    assert.ok(collectTextValues(lbTree).includes('3 / 4'), 'Lightbox can page to next image');
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-backdrop').props.onPress();
+    tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    assert.equal(collectElementsByType(tree, ChatBubbleImageLightbox).length, 0, 'Lightbox closed');
+    void RNModal;
+
+    // Collapse again via summary Pressable.
+    summaryTree = renderSummary(summarySlotOf(tree));
+    findOneByTestID(summaryTree, 'chat-bubble-media-summary').props.onPress();
+    tree = renderMedia(threeHarness, 'm-3img', 'three images');
+    assert.equal(collectElementsByType(tree, ChatBubbleThumbnailItem).length, 0, 'clicking summary again collapses chips');
+
+    // 3. Mixed 2 images + 1 file summary subtitle and stacked preview composition.
+    const mixedHarness = makeHarness();
+    fresh.__i18n.setLanguageOverride('en');
+    tree = renderMedia(mixedHarness, 'm-mixed', 'two images one file');
+    const mixedSummaryHarness = makeHarness();
+    let mixedSummary = mixedSummaryHarness.render(summarySlotOf(tree).type, summarySlotOf(tree).props);
+    assert.ok(collectTextValues(mixedSummary).includes('3 attachments'));
+    assert.ok(collectTextValues(mixedSummary).includes('2 images · 1 files'), 'mixed english subtitle');
+    assert.equal(collectElementsByType(mixedSummary, ChatBubbleStackImageThumb).length, 2, '2 stacked image thumbs');
+    assert.ok(collectIconNames(findOneByTestID(mixedSummary, 'chat-bubble-media-stack-item-2')).includes('FileText'), '3rd stack slot is file icon');
+    assert.equal(findByTestID(mixedSummary, 'chat-bubble-media-stack-item-3').length, 0);
+
+    fresh.__i18n.setLanguageOverride('zh-CN');
+    tree = renderMedia(mixedHarness, 'm-mixed', 'two images one file');
+    mixedSummary = mixedSummaryHarness.render(summarySlotOf(tree).type, summarySlotOf(tree).props);
+    assert.ok(collectTextValues(mixedSummary).includes('3 个附件'));
+    assert.ok(collectTextValues(mixedSummary).includes('2 张图片 · 1 个文件'), 'mixed chinese subtitle');
+
+    // 4. All-files subtitle branch.
+    fresh.__i18n.setLanguageOverride('en');
+    const filesHarness = makeHarness();
+    tree = renderMedia(filesHarness, 'm-2files', 'two files');
+    const filesSummaryHarness = makeHarness();
+    const filesSummary = filesSummaryHarness.render(summarySlotOf(tree).type, summarySlotOf(tree).props);
+    assert.ok(collectTextValues(filesSummary).includes('2 attachments'));
+    assert.ok(collectTextValues(filesSummary).includes('2 files'));
+    fresh.__i18n.setLanguageOverride('zh-CN');
+    const filesSummaryZh = filesSummaryHarness.render(summarySlotOf(tree).type, summarySlotOf(tree).props);
+    assert.ok(collectTextValues(filesSummaryZh).includes('2 个文件'));
+  } finally {
+    messagesMod.messages.resources = savedResources;
+    fresh.__i18n.setLanguageOverride('en');
+    for (const h of allHarnesses) {
+      try { h.unmount(); } catch { /* ignore */ }
     }
     fresh.resetChatBubbleImageCache();
     cleanup();
