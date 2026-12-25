@@ -269,8 +269,6 @@ function registerChatBubbleTransformers(client: PluginClientContext): () => void
           if (getTimelineStyle().chatBubbles === false) return undefined;
           if ((item as { type: string }).type !== "assistant_message") return undefined;
           if (typeof item.text !== "string" || item.text.trim() === "") return undefined;
-          // Messages containing a ui/app fence belong to genui's own transformer.
-          if (hasUiFence(item.text)) return undefined;
           return buildBubbleItem(item, "assistant");
         }, undefined);
       },

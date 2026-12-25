@@ -160,7 +160,7 @@
     },
     "chatBubbles": {
       "label": "Main-chat assistant bubbles (experimental)",
-      "hint": "Experimental feature, off by default. Assistant messages containing ```ui or ```app Generative UI blocks are not claimed as bubbles; they are left to the genui plugin (or Paseo's native rendering when genui is absent). Assistant replies and user prompts become left- and right-aligned bubbles; user messages also use Markdown (code blocks no longer degrade to plain text). Turn off to restore Paseo native rows immediately (including native user rewind).",
+      "hint": "Experimental feature, off by default. When on, main-chat tasks (user prompts) and assistant replies are shown as right- and left-aligned chat bubbles (including Markdown), and ```ui / ```app Generative UI blocks are bridged and rendered inside the bubble (falling back to source code when genui is not installed). Turn off to restore Paseo native rows immediately (including native user rewind).",
       "on": "On",
       "off": "Off"
     },

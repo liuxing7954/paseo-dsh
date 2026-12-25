@@ -105,11 +105,20 @@ test('chat bubbles wait for style bootstrap (L3), then follow chatBubbles toggle
     assert.equal('attachments' in complete.items[0].data, false, 'attachments are gone');
     assert.equal(chatBubbleSchema.safeParse(complete.items[0].data).success, true);
 
-    // H1: assistant messages containing a ui/app fence yield to genui.
-    assert.equal(
-      assistantTransform({ item: { type: 'assistant_message', text: '前言\n```ui\nCard("A")\n```\n后记' }, phase: 'complete' }),
-      undefined,
-    );
+    // Assistant messages containing a ui/app fence are claimed by the bubble
+    // transformer and rendered inline via GenuiBubbleBlock.
+    for (const text of ['前言\n```ui\nCard("A")\n```\n后记', '前言\n```app\n<html></html>\n```\n后记']) {
+      const fenced = assistantTransform({ item: { type: 'assistant_message', text, messageId: 'm-ui' }, phase: 'complete' });
+      assert.equal(fenced.items.length, 1);
+      assert.equal(fenced.items[0].type, 'plugin');
+      assert.equal(fenced.items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
+      assert.deepEqual(fenced.items[0].data, { role: 'assistant', text, messageId: 'm-ui' });
+    }
+    // A ```ui line nested inside a 4-backtick fence is not a top-level ui fence: claimed as plain bubble.
+    const fourBacktickText = ['````', '```ui', 'Card("A")', '```', '````'].join('\n');
+    const fourBacktickBubble = assistantTransform({ item: { type: 'assistant_message', text: fourBacktickText }, phase: 'complete' });
+    assert.equal(fourBacktickBubble.items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
+    assert.equal(hasUiFence(fourBacktickBubble.items[0].data.text), false);
     // ```uix, ```ts, and plain text are still claimed by the bubble transformer.
     assert.ok(assistantTransform({ item: { type: 'assistant_message', text: '```uix\nnope\n```' }, phase: 'complete' }));
     assert.ok(assistantTransform({ item: { type: 'assistant_message', text: '```ts\nconst x = 1;\n```' }, phase: 'complete' }));
@@ -510,15 +519,36 @@ function loadRenderableBubble() {
   }
 }
 
-test('captureHostBridge ref is attached only for bubbles with a genui block segment', () => {
+function collectElementsByType(node, type, out = []) {
+  if (node == null || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElementsByType(child, type, out);
+    return out;
+  }
+  if (node.type === type) out.push(node);
+  if (node.props && node.props.children) collectElementsByType(node.props.children, type, out);
+  return out;
+}
+
+test('transformed ui/app bubbles render GenuiBubbleBlock with captureHostBridge while plain text stays unbridged', async () => {
   const fresh = loadRenderableBubble();
-  const { captureHostBridge } = require('../client/chat-bubble-genui.tsx');
+  const { captureHostBridge, GenuiBubbleBlock } = require('../client/chat-bubble-genui.tsx');
   const renderers = [];
+  const active = new Map();
   const cleanup = fresh.contributeChatBubbles({
+    rpc: async () => ({ status: 'ready', values: { chatBubbles: true }, revision: 'r-bubble' }),
     addTimelineRenderer(renderer) { renderers.push(renderer); return () => {}; },
-    addTimelineTransformer() { return () => {}; },
+    addTimelineTransformer({ id, transform }) {
+      active.set(id, transform);
+      return () => { active.delete(id); };
+    },
   });
   try {
+    await flush();
+    await flush();
+    const assistantTransform = active.get('dsh-chat-bubble-assistant');
+    assert.equal(typeof assistantTransform, 'function', 'chatBubbles:true mounts assistant transformer');
+
     const Guarded = renderers[0].Component;
     const harness = createHookHarness();
     const theme = { colors: new Proxy({}, { get: () => '#000' }) };
@@ -529,27 +559,49 @@ test('captureHostBridge ref is attached only for bubbles with a genui block segm
       agentId: 'agent-1',
       timestamp: new Date(0),
     };
-    const innerType = (data) => Guarded({ ...baseProps, item: { type: 'plugin', kind: CHAT_BUBBLE_RENDERER_KIND, version: 1, data } }).props.children.type;
-    try {
-      const plain = harness.render(innerType({ role: 'assistant', text: '纯文本回复' }), { ...baseProps, item: { data: { role: 'assistant', text: '纯文本回复' } } });
-      assert.equal(plain.props.ref, undefined, 'plain text bubble must not attach captureHostBridge');
+    const renderItem = (transformed) => {
+      const item = transformed.items[0];
+      const innerFn = Guarded({ ...baseProps, item }).props.children.type;
+      return harness.render(innerFn, { ...baseProps, item: { data: item.data } });
+    };
 
-      const nonUiFence = { role: 'assistant', text: '```ts\nconst x = 1;\n```' };
-      const nonUiTree = harness.render(innerType(nonUiFence), { ...baseProps, item: { data: nonUiFence } });
-      assert.equal(nonUiTree.props.ref, undefined, 'non-ui code fence bubble must not attach captureHostBridge');
+    const plainItem = assistantTransform({ item: { type: 'assistant_message', text: '纯文本回复' }, phase: 'complete' });
+    const plainTree = renderItem(plainItem);
+    assert.equal(plainTree.props.ref, undefined, 'plain text bubble must not attach captureHostBridge');
+    assert.equal(collectElementsByType(plainTree, GenuiBubbleBlock).length, 0, 'plain text bubble renders no GenuiBubbleBlock');
 
-      // Legacy plugin timeline item carrying a ```ui block segment.
-      const legacyUi = { role: 'assistant', text: '前言\n```ui\nCard("A")\n```\n后记' };
-      const uiTree = harness.render(innerType(legacyUi), { ...baseProps, item: { data: legacyUi } });
-      assert.equal(uiTree.props.ref, captureHostBridge, 'bubble with a genui block segment attaches captureHostBridge');
+    const nonUiItem = assistantTransform({ item: { type: 'assistant_message', text: '```ts\nconst x = 1;\n```' }, phase: 'complete' });
+    assert.equal(renderItem(nonUiItem).props.ref, undefined, 'non-ui code fence bubble must not attach captureHostBridge');
 
-      const userUi = { role: 'user', text: '```ui\nCard("A")\n```' };
-      const userTree = harness.render(innerType(userUi), { ...baseProps, item: { data: userUi } });
-      assert.equal(userTree.props.ref, undefined, 'user bubble never renders genui blocks -> no ref');
-    } finally {
-      harness.unmount();
+    const fourBacktickText = ['````', '```ui', 'Card("A")', '```', '````'].join('\n');
+    const fourBacktickItem = assistantTransform({ item: { type: 'assistant_message', text: fourBacktickText }, phase: 'complete' });
+    const fourBacktickTree = renderItem(fourBacktickItem);
+    assert.equal(fourBacktickItem.items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
+    assert.equal(fourBacktickTree.props.ref, undefined, '4-backtick nested ui fence stays plain text without captureHostBridge');
+    assert.equal(collectElementsByType(fourBacktickTree, GenuiBubbleBlock).length, 0);
+
+    for (const lang of ['ui', 'app']) {
+      const text = lang === 'ui' ? '前言\n```ui\nCard("A")\n```\n后记' : '前言\n```app\n<html></html>\n```\n后记';
+      const transformed = assistantTransform({ item: { type: 'assistant_message', text, messageId: 'm-1' }, phase: 'complete' });
+      assert.equal(transformed.items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
+      const tree = renderItem(transformed);
+      assert.equal(tree.props.ref, captureHostBridge, `${lang} bubble attaches captureHostBridge`);
+      const blocks = collectElementsByType(tree, GenuiBubbleBlock);
+      assert.equal(blocks.length, 1, `${lang} bubble renders GenuiBubbleBlock inside the bubble`);
+      assert.equal(blocks[0].props.segment.language, lang);
     }
+
+    const userData = { role: 'user', text: '```ui\nCard("A")\n```' };
+    const userInnerFn = Guarded({
+      ...baseProps,
+      item: { type: 'plugin', kind: CHAT_BUBBLE_RENDERER_KIND, version: 1, data: userData },
+    }).props.children.type;
+    const userTree = harness.render(userInnerFn, { ...baseProps, item: { data: userData } });
+    assert.equal(userTree.props.ref, undefined, 'user bubble never renders genui blocks -> no ref');
+
+    harness.unmount();
   } finally {
+    applyTimelineStyle(TIMELINE_STYLE_DEFAULTS);
     cleanup();
   }
 });
