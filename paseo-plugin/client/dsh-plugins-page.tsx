@@ -541,9 +541,12 @@ function DshPluginsPageBody({ theme, host, layout, openDisplaySettings }: DshPlu
   useEffect(() => {
     if (job === null || job.state !== "running") return;
     let cancelled = false;
+    let inFlight = false;
     let timer: ReturnType<typeof setInterval> | undefined;
 
     const tick = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const next = await jobStatus({ id: job.id });
         if (cancelled) return;
@@ -562,6 +565,8 @@ function DshPluginsPageBody({ theme, host, layout, openDisplaySettings }: DshPlu
             errorDetail: failure.detail,
             finishedAt: Date.now(),
           });
+      } finally {
+        inFlight = false;
       }
     };
 

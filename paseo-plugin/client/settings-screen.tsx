@@ -43,25 +43,68 @@ const LANGUAGE_OPTIONS = [
   { value: "zh-CN", label: "settings.language.zhCN" },
 ] as const satisfies readonly { value: LanguageChoice; label: string }[];
 
-const ENABLED_OPTIONS = [
-  { value: true, label: "settings.enabled.on" },
-  { value: false, label: "settings.enabled.off" },
-] as const satisfies readonly { value: boolean; label: string }[];
-
-const SUBAGENT_CARDS_OPTIONS = [
-  { value: true, label: "settings.subagentCards.on" },
-  { value: false, label: "settings.subagentCards.off" },
-] as const satisfies readonly { value: boolean; label: string }[];
-
-const CHAT_BUBBLES_OPTIONS = [
-  { value: true, label: "settings.chatBubbles.on" },
-  { value: false, label: "settings.chatBubbles.off" },
-] as const satisfies readonly { value: boolean; label: string }[];
-
 const SCOPE_OPTIONS = [
   { value: "all", label: "settings.scope.all" },
   { value: "selected", label: "settings.scope.selected" },
 ] as const satisfies readonly { value: TimelineProviderMode; label: string }[];
+
+interface BooleanChipFieldProps {
+  styles: Record<string, any>;
+  t: (key: string, args?: Record<string, unknown>) => string;
+  labelKey: string;
+  hintKey: string;
+  onKey: string;
+  offKey: string;
+  value: boolean;
+  disabled: boolean;
+  guardLabel: string;
+  onChange: (value: boolean) => Promise<void>;
+}
+
+/** The three on/off chip rows on the display settings screen. */
+function BooleanChipField({
+  styles,
+  t,
+  labelKey,
+  hintKey,
+  onKey,
+  offKey,
+  value,
+  disabled,
+  guardLabel,
+  onChange,
+}: BooleanChipFieldProps) {
+  const options = [
+    { value: true, label: onKey },
+    { value: false, label: offKey },
+  ];
+  return (
+    <View style={styles.field}>
+      <Text style={styles.label}>{t(labelKey)}</Text>
+      <View style={styles.chipRow}>
+        {options.map((option) => {
+          const selected = value === option.value;
+          return (
+            <Pressable
+              key={String(option.value)}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              accessibilityLabel={t(option.label)}
+              disabled={disabled}
+              onPress={() => guardAsync(guardLabel, () => onChange(option.value))}
+              style={[styles.chip, selected ? styles.chipSelected : null]}
+            >
+              <Text style={[styles.chipLabel, selected ? styles.chipLabelSelected : null]}>
+                {t(option.label)}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <Text style={styles.hint}>{t(hintKey)}</Text>
+    </View>
+  );
+}
 
 /** Keep provider options sorted, de-duplicated, and including any already-saved ids. */
 function mergeProviderOptions(
@@ -348,80 +391,44 @@ export function TimelineSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Text style={styles.hint}>{t("settings.language.hint")}</Text>
       </View>
 
-      <View style={styles.field}>
-        <Text style={styles.label}>{t("settings.enabled.label")}</Text>
-        <View style={styles.chipRow}>
-          {ENABLED_OPTIONS.map((option) => {
-            const selected = current.enabled === option.value;
-            return (
-              <Pressable
-                key={String(option.value)}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                accessibilityLabel={t(option.label)}
-                disabled={controlsDisabled}
-                onPress={() => guardAsync("timeline enabled save", () => setEnabled(option.value))}
-                style={[styles.chip, selected ? styles.chipSelected : null]}
-              >
-                <Text style={[styles.chipLabel, selected ? styles.chipLabelSelected : null]}>
-                  {t(option.label)}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-        <Text style={styles.hint}>{t("settings.enabled.hint")}</Text>
-      </View>
+      <BooleanChipField
+        styles={styles}
+        t={t}
+        labelKey={"settings.enabled.label"}
+        hintKey={"settings.enabled.hint"}
+        onKey={"settings.enabled.on"}
+        offKey={"settings.enabled.off"}
+        value={current.enabled}
+        disabled={controlsDisabled}
+        guardLabel="timeline enabled save"
+        onChange={setEnabled}
+      />
 
-      <View style={styles.field}>
-        <Text style={styles.label}>{t("settings.subagentCards.label")}</Text>
-        <View style={styles.chipRow}>
-          {SUBAGENT_CARDS_OPTIONS.map((option) => {
-            const selected = current.subagentCards === option.value;
-            return (
-              <Pressable
-                key={String(option.value)}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                accessibilityLabel={t(option.label)}
-                disabled={controlsDisabled}
-                onPress={() => guardAsync("subagent cards save", () => setSubagentCards(option.value))}
-                style={[styles.chip, selected ? styles.chipSelected : null]}
-              >
-                <Text style={[styles.chipLabel, selected ? styles.chipLabelSelected : null]}>
-                  {t(option.label)}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-        <Text style={styles.hint}>{t("settings.subagentCards.hint")}</Text>
-      </View>
+      <BooleanChipField
+        styles={styles}
+        t={t}
+        labelKey={"settings.subagentCards.label"}
+        hintKey={"settings.subagentCards.hint"}
+        onKey={"settings.subagentCards.on"}
+        offKey={"settings.subagentCards.off"}
+        value={current.subagentCards}
+        disabled={controlsDisabled}
+        guardLabel="subagent cards save"
+        onChange={setSubagentCards}
+      />
 
-      <View style={styles.field}>
-        <Text style={styles.label}>{t("settings.chatBubbles.label")}</Text>
-        <View style={styles.chipRow}>
-          {CHAT_BUBBLES_OPTIONS.map((option) => {
-            const selected = current.chatBubbles === option.value;
-            return (
-              <Pressable
-                key={String(option.value)}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                accessibilityLabel={t(option.label)}
-                disabled={controlsDisabled}
-                onPress={() => guardAsync("chat bubbles save", () => setChatBubbles(option.value))}
-                style={[styles.chip, selected ? styles.chipSelected : null]}
-              >
-                <Text style={[styles.chipLabel, selected ? styles.chipLabelSelected : null]}>
-                  {t(option.label)}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-        <Text style={styles.hint}>{t("settings.chatBubbles.hint")}</Text>
-      </View>
+      <BooleanChipField
+        styles={styles}
+        t={t}
+        labelKey={"settings.chatBubbles.label"}
+        hintKey={"settings.chatBubbles.hint"}
+        onKey={"settings.chatBubbles.on"}
+        offKey={"settings.chatBubbles.off"}
+        value={current.chatBubbles}
+        disabled={controlsDisabled}
+        guardLabel="chat bubbles save"
+        onChange={setChatBubbles}
+      />
 
       <View style={[styles.field, styles.dimmed]}>
         <Text style={styles.label}>{t("settings.scope.label")}</Text>

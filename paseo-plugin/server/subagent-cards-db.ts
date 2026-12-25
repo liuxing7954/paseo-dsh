@@ -1,9 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
   DSH_PROVIDER_ID,
+  subagentCardKey,
   type SubagentChatTurn,
   type SubagentEntry,
   type SubagentInfo,
@@ -11,6 +12,7 @@ import {
 } from "../shared/subagents-api";
 import {
   readSubagentTranscript,
+  isSubagentTranscriptReadFailure,
   type SubagentTranscriptOptions,
 } from "./subagent-transcript";
 
@@ -25,6 +27,7 @@ const MAX_ENTRIES = 40;
 const MAX_CHAT_TURNS = 200;
 const SQLITE_BUSY_TIMEOUT_MS = 1000;
 const MIN_DEDUPE_CHARS = 40;
+const MIDPOINT_WINDOW_CHARS = 4;
 const MAX_HALVING_PASSES = 3;
 
 const UNKNOWN_INPUT_FIELDS = [
@@ -117,21 +120,56 @@ function truncateTitle(value: string): string {
   return `${collapsed.slice(0, MAX_TITLE_CHARS - 1).trimEnd()}…`;
 }
 
-function isMissingChildRetiredError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("child_retired");
+export interface SubagentCardsLoadFailure {
+  readonly ok: false;
+  readonly reason: "db-unavailable" | "read-failed";
+  readonly error: string;
 }
 
-function isMissingTimelineTextError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("timeline_text");
+export function isSubagentCardsLoadFailure(value: unknown): value is SubagentCardsLoadFailure {
+  return isRecord(value) && value.ok === false;
+}
+
+const DB_LOG_PREFIX = "[dsh-paseo] subagent-cards-db:";
+
+interface SchemaFlags {
+  hasChildRetired: boolean;
+  hasRetiredBy: boolean;
+  hasTimelineText: boolean;
+}
+
+const connections = new Map<string, DatabaseSync>();
+const statements = new Map<string, StatementSync>();
+const schemaFlags = new Map<string, SchemaFlags>();
+const dbIdentity = new Map<string, { dev: number; ino: number }>();
+const openFailures = new Map<string, SubagentCardsLoadFailure>();
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function logDbError(message: string, error: unknown): void {
+  try {
+    process.stderr.write(`${DB_LOG_PREFIX} ${message}: ${errorMessage(error)}\n`);
+  } catch {
+    // stderr may be closed or unwritable; logging must never throw.
+  }
+}
+
+function missingDbFailure(): SubagentCardsLoadFailure {
+  return { ok: false, reason: "db-unavailable", error: "database not found" };
+}
+
+function readFailedFailure(error: unknown): SubagentCardsLoadFailure {
+  return { ok: false, reason: "read-failed", error: errorMessage(error) };
 }
 
 export function dedupeSnapshotText(text: string): string {
   if (typeof text !== "string" || text === "") return text;
 
   let current = text;
-  // Pass 1: collapse adjacent identical paragraph blocks (> 40 trimmed chars).
+  // Pass 1: collapse adjacent identical paragraph blocks longer than MIN_DEDUPE_CHARS.
+  // Short blocks are kept: repeated short lines are normal content, not snapshot repeats.
   const initialBlocks = current.split(/\n{2,}/);
   if (initialBlocks.length >= 2) {
     const deduped: string[] = [];
@@ -179,8 +217,8 @@ export function dedupeSnapshotText(text: string): string {
     // Also handle two identical halves separated by whitespace near the midpoint.
     if (trimmed.length > MIN_DEDUPE_CHARS * 2) {
       const approxMid = Math.floor(trimmed.length / 2);
-      const searchStart = Math.max(MIN_DEDUPE_CHARS, approxMid - 4);
-      const searchEnd = Math.min(trimmed.length - MIN_DEDUPE_CHARS, approxMid + 4);
+      const searchStart = Math.max(MIN_DEDUPE_CHARS, approxMid - MIDPOINT_WINDOW_CHARS);
+      const searchEnd = Math.min(trimmed.length - MIN_DEDUPE_CHARS, approxMid + MIDPOINT_WINDOW_CHARS);
       for (let i = searchStart; i <= searchEnd; i += 1) {
         if (!/\s/.test(trimmed[i])) continue;
         const left = trimmed.slice(0, i).trim();
@@ -298,12 +336,104 @@ export function summarizeToolCall(item: Record<string, unknown>): string {
   return line.length > MAX_TOOL_SUMMARY_CHARS ? line.slice(0, MAX_TOOL_SUMMARY_CHARS) : line;
 }
 
-function openReadOnlyDb(dbPath: string): DatabaseSync | null {
-  if (!dbPath || !existsSync(dbPath)) return null;
-  return new DatabaseSync(dbPath, {
-    readOnly: true,
-    timeout: SQLITE_BUSY_TIMEOUT_MS,
-  });
+function invalidateConnection(dbPath: string, db: DatabaseSync | null): void {
+  if (db !== null) {
+    try {
+      db.close();
+    } catch {
+      // Connection may already be closed.
+    }
+  }
+  connections.delete(dbPath);
+  const prefix = `${dbPath}\0`;
+  for (const key of [...statements.keys()]) {
+    if (key.startsWith(prefix)) statements.delete(key);
+  }
+  schemaFlags.delete(dbPath);
+  dbIdentity.delete(dbPath);
+}
+
+/**
+ * Release the cached read-only connection for one database path. A service that owns a single
+ * path calls this on dispose so a plugin hot reload does not keep the fd and prepared statements
+ * of the previous instance alive. Other paths stay cached.
+ */
+export function releaseSubagentDbConnection(dbPath: string): void {
+  invalidateConnection(dbPath, connections.get(dbPath) ?? null);
+  openFailures.delete(dbPath);
+}
+
+function probeSchemaFlags(db: DatabaseSync): SchemaFlags {
+  const scopeColumns = db.prepare("PRAGMA table_info(timeline_scopes)").all();
+  const rowColumns = db.prepare("PRAGMA table_info(timeline_rows)").all();
+  const textColumns = db.prepare("PRAGMA table_info(timeline_text)").all();
+  return {
+    hasChildRetired: scopeColumns.some((column) => column.name === "child_retired"),
+    hasRetiredBy: rowColumns.some((column) => column.name === "retired_by"),
+    hasTimelineText: textColumns.length > 0,
+  };
+}
+
+function openCachedReadOnlyDb(dbPath: string): DatabaseSync | null {
+  let opened: DatabaseSync | null = null;
+  try {
+    if (!existsSync(dbPath)) {
+      openFailures.set(dbPath, missingDbFailure());
+      return null;
+    }
+    const stat = statSync(dbPath);
+    const identity = { dev: stat.dev, ino: stat.ino };
+    const cached = connections.get(dbPath);
+    if (cached !== undefined) {
+      const knownIdentity = dbIdentity.get(dbPath);
+      if (
+        cached.isOpen
+        && knownIdentity !== undefined
+        && knownIdentity.dev === identity.dev
+        && knownIdentity.ino === identity.ino
+      ) {
+        openFailures.delete(dbPath);
+        return cached;
+      }
+      invalidateConnection(dbPath, cached);
+    }
+    const db = new DatabaseSync(dbPath, {
+      readOnly: true,
+      timeout: SQLITE_BUSY_TIMEOUT_MS,
+    });
+    opened = db;
+    connections.set(dbPath, db);
+    schemaFlags.set(dbPath, probeSchemaFlags(db));
+    dbIdentity.set(dbPath, identity);
+    openFailures.delete(dbPath);
+    return db;
+  } catch (error) {
+    logDbError(`failed to open ${dbPath}`, error);
+    invalidateConnection(dbPath, opened);
+    openFailures.set(dbPath, readFailedFailure(error));
+    return null;
+  }
+}
+
+function openFailureFor(dbPath: string): SubagentCardsLoadFailure {
+  return openFailures.get(dbPath) ?? missingDbFailure();
+}
+
+function getSchemaFlags(db: DatabaseSync, dbPath: string): SchemaFlags {
+  const cached = schemaFlags.get(dbPath);
+  if (cached !== undefined) return cached;
+  const flags = probeSchemaFlags(db);
+  schemaFlags.set(dbPath, flags);
+  return flags;
+}
+
+function getStatement(db: DatabaseSync, dbPath: string, sql: string): StatementSync {
+  const key = `${dbPath}\0${sql}`;
+  const cached = statements.get(key);
+  if (cached !== undefined) return cached;
+  const statement = db.prepare(sql);
+  statements.set(key, statement);
+  return statement;
 }
 
 function parseScopes(rows: RawScopeRow[], providerId: string): ParsedScope[] {
@@ -327,71 +457,66 @@ function parseScopes(rows: RawScopeRow[], providerId: string): ParsedScope[] {
   return scopes;
 }
 
-function queryAllScopes(db: DatabaseSync, providerId: string): ParsedScope[] {
-  let rows: RawScopeRow[];
-  try {
-    rows = db.prepare(
-      "SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE subagent_id IS NOT NULL AND child_retired = 0",
-    ).all() as unknown as RawScopeRow[];
-  } catch (error) {
-    if (!isMissingChildRetiredError(error)) throw error;
-    rows = db.prepare(
-      "SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE subagent_id IS NOT NULL",
-    ).all() as unknown as RawScopeRow[];
-  }
+function queryAllScopes(
+  db: DatabaseSync,
+  dbPath: string,
+  flags: SchemaFlags,
+  providerId: string,
+): ParsedScope[] {
+  const retiredClause = flags.hasChildRetired ? " AND child_retired = 0" : "";
+  const sql = `SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE subagent_id IS NOT NULL${retiredClause} AND CASE WHEN json_valid(descriptor) THEN json_extract(descriptor, '$.provider') END = ?`;
+  const rows = getStatement(db, dbPath, sql).all(providerId) as unknown as RawScopeRow[];
   return parseScopes(rows, providerId);
 }
 
 function querySingleScope(
   db: DatabaseSync,
+  dbPath: string,
+  flags: SchemaFlags,
   parentAgentId: string,
   subagentId: string,
   providerId: string,
 ): ParsedScope | null {
-  let rows: RawScopeRow[];
-  try {
-    rows = db.prepare(
-      "SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE agent_id = ? AND subagent_id = ? AND child_retired = 0",
-    ).all(parentAgentId, subagentId) as unknown as RawScopeRow[];
-  } catch (error) {
-    if (!isMissingChildRetiredError(error)) throw error;
-    rows = db.prepare(
-      "SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE agent_id = ? AND subagent_id = ?",
-    ).all(parentAgentId, subagentId) as unknown as RawScopeRow[];
-  }
+  const retiredClause = flags.hasChildRetired ? " AND child_retired = 0" : "";
+  const sql = `SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE agent_id = ? AND subagent_id = ?${retiredClause} LIMIT 1`;
+  const rows = getStatement(db, dbPath, sql).all(parentAgentId, subagentId) as unknown as RawScopeRow[];
   return parseScopes(rows, providerId)[0] ?? null;
 }
 
-function queryToolCount(db: DatabaseSync, scopeId: number | string): number | null {
+function queryToolCount(
+  db: DatabaseSync,
+  dbPath: string,
+  flags: SchemaFlags,
+  scopeId: number | string,
+): number | null {
+  const retiredClause = flags.hasRetiredBy ? " AND retired_by IS NULL" : "";
+  const sql = `SELECT COUNT(DISTINCT COALESCE(json_extract(row, '$.item.callId'), json_extract(row, '$.item.id'), CAST(seq_end AS TEXT))) AS cnt FROM timeline_rows WHERE scope_id = ?${retiredClause} AND item_type = 'tool_call'`;
   try {
-    const result = db.prepare(
-      "SELECT COUNT(DISTINCT COALESCE(json_extract(row, '$.item.callId'), json_extract(row, '$.item.id'), CAST(seq_end AS TEXT))) AS cnt FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'tool_call'",
-    ).get(scopeId) as { cnt?: unknown } | undefined;
+    const result = getStatement(db, dbPath, sql).get(scopeId) as { cnt?: unknown } | undefined;
     const count = Number(result?.cnt);
     return Number.isFinite(count) ? count : 0;
-  } catch {
+  } catch (error) {
+    logDbError(`tool count query failed for ${dbPath}`, error);
     return null;
   }
 }
 
 function queryTimelineTextChunks(
   db: DatabaseSync,
+  dbPath: string,
+  flags: SchemaFlags,
   scopeId: number | string,
   seqStarts: number[],
 ): Map<number, string> {
   const result = new Map<number, string>();
-  if (seqStarts.length === 0) return result;
+  if (!flags.hasTimelineText || seqStarts.length === 0) return result;
 
   const placeholders = seqStarts.map(() => "?").join(", ");
-  let rows: RawTextChunkRow[];
-  try {
-    rows = db.prepare(
-      `SELECT seq_start, seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start IN (${placeholders}) ORDER BY seq_start ASC, seq ASC`,
-    ).all(scopeId, ...seqStarts) as unknown as RawTextChunkRow[];
-  } catch (error) {
-    if (isMissingTimelineTextError(error)) return result;
-    throw error;
-  }
+  const sql = `SELECT seq_start, seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start IN (${placeholders}) ORDER BY seq_start ASC, seq ASC`;
+  const rows = getStatement(db, dbPath, sql).all(
+    scopeId,
+    ...seqStarts,
+  ) as unknown as RawTextChunkRow[];
 
   const buffers = new Map<number, string[]>();
   for (const chunk of rows) {
@@ -421,12 +546,17 @@ function queryTimelineTextChunks(
 
 function readScopeInfo(
   db: DatabaseSync,
+  dbPath: string,
+  flags: SchemaFlags,
   scope: ParsedScope,
   transcriptOptions?: SubagentTranscriptOptions,
 ): SubagentInfo {
-  const rawRows = db.prepare(
-    "SELECT seq_start, seq_end, item_type, row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL ORDER BY seq_end DESC LIMIT ?",
-  ).all(scope.scopeId, MAX_TIMELINE_ROWS) as unknown as RawTimelineRow[];
+  const retiredClause = flags.hasRetiredBy ? " AND retired_by IS NULL" : "";
+  const rowsSql = `SELECT seq_start, seq_end, item_type, row FROM timeline_rows WHERE scope_id = ?${retiredClause} ORDER BY seq_end DESC LIMIT ?`;
+  const rawRows = getStatement(db, dbPath, rowsSql).all(
+    scope.scopeId,
+    MAX_TIMELINE_ROWS,
+  ) as unknown as RawTimelineRow[];
   rawRows.reverse();
 
   const parsedRows: ParsedTimelineRow[] = [];
@@ -455,7 +585,13 @@ function readScopeInfo(
     });
   }
 
-  const textBySeqStart = queryTimelineTextChunks(db, scope.scopeId, [...textSeqStarts]);
+  const textBySeqStart = queryTimelineTextChunks(
+    db,
+    dbPath,
+    flags,
+    scope.scopeId,
+    [...textSeqStarts],
+  );
 
   const entries: SubagentEntry[] = [];
   const indexByKey = new Map<string, number>();
@@ -545,30 +681,34 @@ function readScopeInfo(
     }
   }
 
-  const transcript = readSubagentTranscript(scope.subagentId, transcriptOptions);
+  const transcriptRaw = readSubagentTranscript(scope.subagentId, transcriptOptions);
+  // A read failure is not "no transcript": fall through to the SQLite chat instead of
+  // pretending the session log is empty. The transcript reader has already logged it.
+  const transcript = isSubagentTranscriptReadFailure(transcriptRaw) ? null : transcriptRaw;
   let model = "";
   let reasoningEffort = "";
-  let chat: SubagentChatTurn[];
-  let liveReply = "";
+  let chat: SubagentChatTurn[] = sqliteChat.length > MAX_CHAT_TURNS
+    ? sqliteChat.slice(-MAX_CHAT_TURNS)
+    : sqliteChat;
 
   if (transcript !== null) {
     model = transcript.model;
     reasoningEffort = transcript.reasoningEffort;
-    chat = transcript.chat;
-    liveReply = transcript.liveReply;
-    for (let i = chat.length - 1; i >= 0; i -= 1) {
-      if (chat[i].role === "assistant") {
-        const text = chat[i].text;
-        lastOutput = text.length > MAX_MESSAGE_CHARS ? text.slice(0, MAX_MESSAGE_CHARS) : text;
-        break;
+    // Keep the SQLite chat when the transcript has no chat turns.
+    if (transcript.chat.length > 0) {
+      chat = transcript.chat;
+      for (let i = chat.length - 1; i >= 0; i -= 1) {
+        if (chat[i].role === "assistant") {
+          const text = chat[i].text;
+          lastOutput = text.length > MAX_MESSAGE_CHARS ? text.slice(0, MAX_MESSAGE_CHARS) : text;
+          break;
+        }
       }
     }
-  } else {
-    chat = sqliteChat.length > MAX_CHAT_TURNS ? sqliteChat.slice(-MAX_CHAT_TURNS) : sqliteChat;
   }
 
   const recentEntries = entries.length > MAX_ENTRIES ? entries.slice(-MAX_ENTRIES) : entries;
-  const counted = queryToolCount(db, scope.scopeId);
+  const counted = queryToolCount(db, dbPath, flags, scope.scopeId);
   const toolCount = counted ?? distinctToolIds.size;
 
   let activity: string | null = null;
@@ -627,7 +767,6 @@ function readScopeInfo(
     model,
     reasoningEffort,
     chat,
-    liveReply,
   };
 }
 
@@ -635,16 +774,17 @@ export function loadAllSubagentCards(
   dbPath: string,
   providerId: string = DSH_PROVIDER_ID,
   transcriptOptions?: SubagentTranscriptOptions,
-): SubagentInfo[] {
-  const db = openReadOnlyDb(dbPath);
-  if (db === null) return [];
+): SubagentInfo[] | SubagentCardsLoadFailure {
+  const db = openCachedReadOnlyDb(dbPath);
+  if (db === null) return openFailureFor(dbPath);
   try {
-    const scopes = queryAllScopes(db, providerId);
-    return scopes.map((scope) => readScopeInfo(db, scope, transcriptOptions));
-  } catch {
-    return [];
-  } finally {
-    db.close();
+    const flags = getSchemaFlags(db, dbPath);
+    const scopes = queryAllScopes(db, dbPath, flags, providerId);
+    return scopes.map((scope) => readScopeInfo(db, dbPath, flags, scope, transcriptOptions));
+  } catch (error) {
+    logDbError(`failed to load cards from ${dbPath}`, error);
+    invalidateConnection(dbPath, db);
+    return readFailedFailure(error);
   }
 }
 
@@ -654,17 +794,18 @@ export function loadSingleSubagentCard(
   subagentId: string,
   providerId: string = DSH_PROVIDER_ID,
   transcriptOptions?: SubagentTranscriptOptions,
-): SubagentInfo | null {
-  const db = openReadOnlyDb(dbPath);
-  if (db === null) return null;
+): SubagentInfo | null | SubagentCardsLoadFailure {
+  const db = openCachedReadOnlyDb(dbPath);
+  if (db === null) return openFailureFor(dbPath);
   try {
-    const scope = querySingleScope(db, parentAgentId, subagentId, providerId);
+    const flags = getSchemaFlags(db, dbPath);
+    const scope = querySingleScope(db, dbPath, flags, parentAgentId, subagentId, providerId);
     if (scope === null) return null;
-    return readScopeInfo(db, scope, transcriptOptions);
-  } catch {
-    return null;
-  } finally {
-    db.close();
+    return readScopeInfo(db, dbPath, flags, scope, transcriptOptions);
+  } catch (error) {
+    logDbError(`failed to load card ${parentAgentId}/${subagentId} from ${dbPath}`, error);
+    invalidateConnection(dbPath, db);
+    return readFailedFailure(error);
   }
 }
 
@@ -673,16 +814,17 @@ export function loadDeltaSubagentCards(
   prevCache: ReadonlyMap<string, SubagentInfo>,
   providerId: string = DSH_PROVIDER_ID,
   transcriptOptions?: SubagentTranscriptOptions,
-): { upserts: SubagentInfo[]; removedKeys: string[] } {
-  const db = openReadOnlyDb(dbPath);
-  if (db === null) return { upserts: [], removedKeys: [] };
+): { upserts: SubagentInfo[]; removedKeys: string[] } | SubagentCardsLoadFailure {
+  const db = openCachedReadOnlyDb(dbPath);
+  if (db === null) return openFailureFor(dbPath);
   try {
-    const scopes = queryAllScopes(db, providerId);
+    const flags = getSchemaFlags(db, dbPath);
+    const scopes = queryAllScopes(db, dbPath, flags, providerId);
     const seenKeys = new Set<string>();
     const upserts: SubagentInfo[] = [];
 
     for (const scope of scopes) {
-      const key = `${scope.parentAgentId}:${scope.subagentId}`;
+      const key = subagentCardKey(scope.parentAgentId, scope.subagentId);
       seenKeys.add(key);
       const prev = prevCache.get(key);
       const nextUpdatedAt = typeof scope.descriptor.updatedAt === "string"
@@ -695,7 +837,7 @@ export function loadDeltaSubagentCards(
         || prev.status === "running"
         || prev.status !== nextStatus
       ) {
-        upserts.push(readScopeInfo(db, scope, transcriptOptions));
+        upserts.push(readScopeInfo(db, dbPath, flags, scope, transcriptOptions));
       }
     }
 
@@ -705,9 +847,58 @@ export function loadDeltaSubagentCards(
     }
 
     return { upserts, removedKeys };
-  } catch {
-    return { upserts: [], removedKeys: [] };
-  } finally {
-    db.close();
+  } catch (error) {
+    logDbError(`failed to load delta cards from ${dbPath}`, error);
+    invalidateConnection(dbPath, db);
+    return readFailedFailure(error);
   }
+}
+
+export function loadManySubagentCards(
+  dbPath: string,
+  keys: ReadonlyArray<{ parentAgentId: string; subagentId: string }>,
+  providerId: string = DSH_PROVIDER_ID,
+  transcriptOptions?: SubagentTranscriptOptions,
+): Map<string, SubagentInfo> | SubagentCardsLoadFailure {
+  const result = new Map<string, SubagentInfo>();
+  if (keys.length === 0) return result;
+  const db = openCachedReadOnlyDb(dbPath);
+  if (db === null) return openFailureFor(dbPath);
+  try {
+    const flags = getSchemaFlags(db, dbPath);
+    const retiredClause = flags.hasChildRetired ? " AND child_retired = 0" : "";
+    const values = keys.map(() => "(?, ?)").join(", ");
+    const params: string[] = [];
+    for (const key of keys) {
+      params.push(key.parentAgentId, key.subagentId);
+    }
+    const sql = `SELECT id, agent_id, subagent_id, descriptor FROM timeline_scopes WHERE (agent_id, subagent_id) IN (VALUES ${values})${retiredClause}`;
+    const rows = getStatement(db, dbPath, sql).all(...params) as unknown as RawScopeRow[];
+    const scopes = parseScopes(rows, providerId);
+    for (const scope of scopes) {
+      const key = subagentCardKey(scope.parentAgentId, scope.subagentId);
+      if (result.has(key)) continue;
+      result.set(key, readScopeInfo(db, dbPath, flags, scope, transcriptOptions));
+    }
+    return result;
+  } catch (error) {
+    logDbError(`failed to load cards by key from ${dbPath}`, error);
+    invalidateConnection(dbPath, db);
+    return readFailedFailure(error);
+  }
+}
+
+export function resetSubagentDbConnections(): void {
+  for (const db of connections.values()) {
+    try {
+      db.close();
+    } catch {
+      // Ignore close failures during reset.
+    }
+  }
+  connections.clear();
+  statements.clear();
+  schemaFlags.clear();
+  dbIdentity.clear();
+  openFailures.clear();
 }

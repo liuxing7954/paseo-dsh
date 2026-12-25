@@ -71,6 +71,8 @@ type HostInfo = { id: string; label: string };
 
 type SnapshotGetter = () => readonly RegistryPluginLike[];
 
+type BridgeSubscribe = (listener: () => void) => () => void;
+
 /** Minimal shape of a React Fiber we traverse (all fields optional/unknown). */
 interface FiberLike {
   type?: unknown;
@@ -97,9 +99,11 @@ const MAX_FIBER_DEPTH = 64;
 /** Bound the per-fiber hook-chain / stores scan. */
 const MAX_HOOK_SCAN = 64;
 
-/** Bounded light polling used only when we can read snapshots but genui is absent. */
-const GENUI_POLL_INTERVAL_MS = 500;
-const GENUI_POLL_MAX_TRIES = 10;
+/** Backoff polling used only when we can read snapshots but genui is absent. */
+const GENUI_POLL_DEFAULT_BASE_MS = 500;
+const GENUI_POLL_DEFAULT_MAX_MS = 8000;
+/** Stop polling after this many attempts per active lease session (genui may be uninstalled). */
+export const MAX_POLL_ATTEMPTS = 15;
 
 /* -------------------------------------------------------------------------- */
 /* Shape checks                                                               */
@@ -155,17 +159,35 @@ export function extractFiber(node: unknown): FiberLike | null {
   return null;
 }
 
-/** Read a `getSnapshot` function off a store instance / hook state, if present. */
-function readGetSnapshot(state: unknown): SnapshotGetter | null {
+interface SnapshotCarrier {
+  getSnapshot: SnapshotGetter;
+  subscribe: BridgeSubscribe | null;
+}
+
+/**
+ * Read a `getSnapshot` and optional `subscribe` off the same store instance /
+ * hook state carrier, if present.
+ */
+function readSnapshotCarrier(state: unknown): SnapshotCarrier | null {
   if (state == null) return null;
-  // Shape A: the object itself is `{ getSnapshot, value }`.
-  const direct = (state as { getSnapshot?: unknown }).getSnapshot;
-  if (typeof direct === "function") return direct as SnapshotGetter;
+  const toCarrier = (candidate: { getSnapshot?: unknown; subscribe?: unknown }): SnapshotCarrier | null => {
+    if (typeof candidate.getSnapshot !== "function") return null;
+    return {
+      getSnapshot: candidate.getSnapshot as SnapshotGetter,
+      subscribe: typeof candidate.subscribe === "function"
+        ? (candidate.subscribe as BridgeSubscribe)
+        : null,
+    };
+  };
+  // Shape A: the object itself is `{ getSnapshot, subscribe?, value }`.
+  const direct = toCarrier(state as { getSnapshot?: unknown; subscribe?: unknown });
+  if (direct != null) return direct;
   // Shape B: an array like `[inst]` whose entry carries `getSnapshot`.
   if (Array.isArray(state)) {
     for (const entry of state) {
-      const gs = entry != null ? (entry as { getSnapshot?: unknown }).getSnapshot : undefined;
-      if (typeof gs === "function") return gs as SnapshotGetter;
+      if (entry == null) continue;
+      const carrier = toCarrier(entry as { getSnapshot?: unknown; subscribe?: unknown });
+      if (carrier != null) return carrier;
     }
   }
   return null;
@@ -188,32 +210,37 @@ function isValidSnapshotGetter(fn: SnapshotGetter): boolean {
  *     `hook.memoizedState` and `hook.queue` for a `getSnapshot`.
  * Only a `getSnapshot` that actually returns an installation list is accepted.
  */
-export function findSnapshotOnFiber(fiber: FiberLike): SnapshotGetter | null {
+function findSnapshotCarrierOnFiber(fiber: FiberLike): SnapshotCarrier | null {
   const queue = fiber.updateQueue as { stores?: unknown } | null | undefined;
   const stores = queue?.stores;
   if (Array.isArray(stores)) {
     for (const store of stores) {
-      const gs = readGetSnapshot(store);
-      if (gs != null && isValidSnapshotGetter(gs)) return gs;
+      const carrier = readSnapshotCarrier(store);
+      if (carrier != null && isValidSnapshotGetter(carrier.getSnapshot)) return carrier;
     }
   }
 
   let hook = fiber.memoizedState as HookLike | null | undefined;
   let scanned = 0;
   while (hook != null && typeof hook === "object" && scanned < MAX_HOOK_SCAN) {
-    const fromState = readGetSnapshot(hook.memoizedState);
-    if (fromState != null && isValidSnapshotGetter(fromState)) return fromState;
-    const fromQueue = readGetSnapshot(hook.queue);
-    if (fromQueue != null && isValidSnapshotGetter(fromQueue)) return fromQueue;
+    const fromState = readSnapshotCarrier(hook.memoizedState);
+    if (fromState != null && isValidSnapshotGetter(fromState.getSnapshot)) return fromState;
+    const fromQueue = readSnapshotCarrier(hook.queue);
+    if (fromQueue != null && isValidSnapshotGetter(fromQueue.getSnapshot)) return fromQueue;
     hook = hook.next as HookLike | null | undefined;
     scanned += 1;
   }
   return null;
 }
 
+export function findSnapshotOnFiber(fiber: FiberLike): SnapshotGetter | null {
+  return findSnapshotCarrierOnFiber(fiber)?.getSnapshot ?? null;
+}
+
 export interface FiberBridgeFindings {
   provider: InstallationProvider | null;
   getSnapshot: SnapshotGetter | null;
+  subscribe: BridgeSubscribe | null;
 }
 
 /**
@@ -224,23 +251,39 @@ export interface FiberBridgeFindings {
 export function walkFiberForBridge(startFiber: FiberLike | null): FiberBridgeFindings {
   let provider: InstallationProvider | null = null;
   let getSnapshot: SnapshotGetter | null = null;
+  let subscribe: BridgeSubscribe | null = null;
   let node = startFiber;
   let depth = 0;
-  while (node != null && depth < MAX_FIBER_DEPTH && (provider == null || getSnapshot == null)) {
+  while (
+    node != null
+    && depth < MAX_FIBER_DEPTH
+    && (provider == null || getSnapshot == null || subscribe == null)
+  ) {
     if (provider == null && typeof node.type === "function") {
       const props = node.memoizedProps as { plugin?: unknown } | null | undefined;
       if (props != null && isPluginInstallationLike(props.plugin)) {
         provider = node.type as InstallationProvider;
       }
     }
-    if (getSnapshot == null) {
-      const found = findSnapshotOnFiber(node);
-      if (found != null) getSnapshot = found;
+    if (getSnapshot == null || subscribe == null) {
+      const carrier = findSnapshotCarrierOnFiber(node);
+      if (carrier != null) {
+        if (getSnapshot == null) {
+          getSnapshot = carrier.getSnapshot;
+          if (subscribe == null && carrier.subscribe != null) subscribe = carrier.subscribe;
+        } else if (
+          subscribe == null
+          && carrier.getSnapshot === getSnapshot
+          && carrier.subscribe != null
+        ) {
+          subscribe = carrier.subscribe;
+        }
+      }
     }
     node = (node.return ?? null) as FiberLike | null;
     depth += 1;
   }
-  return { provider, getSnapshot };
+  return { provider, getSnapshot, subscribe };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -250,11 +293,13 @@ export function walkFiberForBridge(startFiber: FiberLike | null): FiberBridgeFin
 interface BridgeCache {
   provider: InstallationProvider | null;
   getSnapshot: SnapshotGetter | null;
+  subscribe: BridgeSubscribe | null;
 }
 
 function createBridgeStore() {
   let provider: InstallationProvider | null = null;
   let getSnapshot: SnapshotGetter | null = null;
+  let subscribeFn: BridgeSubscribe | null = null;
   let version = 0;
   const listeners = new Set<() => void>();
 
@@ -278,7 +323,7 @@ function createBridgeStore() {
     return version;
   }
   function read(): BridgeCache {
-    return { provider, getSnapshot };
+    return { provider, getSnapshot, subscribe: subscribeFn };
   }
   function update(next: Partial<BridgeCache>): void {
     let changed = false;
@@ -290,14 +335,23 @@ function createBridgeStore() {
       getSnapshot = next.getSnapshot;
       changed = true;
     }
+    if (next.subscribe != null && next.subscribe !== subscribeFn) {
+      subscribeFn = next.subscribe;
+      changed = true;
+    }
     if (changed) emit();
   }
   function reset(): void {
     provider = null;
     getSnapshot = null;
-    version += 1;
+    subscribeFn = null;
+    emit();
   }
-  return { subscribe, getVersion, read, update, reset };
+  /** Notify listeners even when no cached value changed (polling tick). */
+  function notify(): void {
+    emit();
+  }
+  return { subscribe, getVersion, read, update, reset, notify };
 }
 
 const bridgeStore = createBridgeStore();
@@ -323,25 +377,120 @@ export function getBridgeCacheVersion(): number {
 }
 
 /**
- * Ref callback for the bubble's outermost `<View>`. Fires for EVERY bubble (even
- * plain-text ones), so the provider + snapshot are cached before a `ui`/`app`
- * block ever renders — the first genui frame then draws immediately.
+ * Ref callback for the outermost `<View>` of bubbles that render genui blocks.
+ * Walking the mounted bubble catches the host `Provider` + registry snapshot
+ * ahead of (or alongside) the first genui render.
  */
 export function captureHostBridge(node: unknown): void {
   if (node == null) return; // unmount callback: nothing to capture.
+  const cached = bridgeStore.read();
+  // Short-circuit once all three pieces are known: skip Fiber extraction and
+  // the upward walk entirely. A missing `subscribe` is backfilled on a later
+  // capture rather than leaving the block on polling forever.
+  if (cached.provider != null && cached.getSnapshot != null && cached.subscribe != null) return;
+  const missingProviderOrSnapshot = cached.provider == null || cached.getSnapshot == null;
   guard(
     "genui captureHostBridge",
     () => {
       const findings = walkFiberForBridge(extractFiber(node));
       const update: Partial<BridgeCache> = {};
-      if (findings.provider != null) update.provider = findings.provider;
-      if (findings.getSnapshot != null) update.getSnapshot = findings.getSnapshot;
+      if (missingProviderOrSnapshot) {
+        if (findings.provider != null) update.provider = findings.provider;
+        if (findings.getSnapshot != null) update.getSnapshot = findings.getSnapshot;
+      }
+      if (findings.subscribe != null) update.subscribe = findings.subscribe;
       // update() only bumps the version (and notifies subscribers) when a value
       // actually changed, so repeated captures are cheap and non-chatty.
       bridgeStore.update(update);
     },
     undefined,
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared singleton backoff poller (ref-counted across unresolved blocks)      */
+/* -------------------------------------------------------------------------- */
+
+let genuiPollBaseMs = GENUI_POLL_DEFAULT_BASE_MS;
+let genuiPollMaxMs = GENUI_POLL_DEFAULT_MAX_MS;
+let genuiPollRefs = 0;
+let genuiPollDelayMs = GENUI_POLL_DEFAULT_BASE_MS;
+let genuiPollTicks = 0;
+let genuiPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+function initialPollDelay(): number {
+  return Math.min(genuiPollBaseMs, genuiPollMaxMs);
+}
+
+function scheduleGenuiPoll(): void {
+  if (genuiPollRefs <= 0 || genuiPollTicks >= MAX_POLL_ATTEMPTS) return;
+  if (genuiPollTimer !== null) clearTimeout(genuiPollTimer);
+  genuiPollTimer = setTimeout(() => {
+    genuiPollTimer = null;
+    if (genuiPollRefs <= 0 || genuiPollTicks >= MAX_POLL_ATTEMPTS) return;
+    genuiPollTicks += 1;
+    // Poke every block so they re-resolve getSnapshot() even though the cached
+    // provider/getSnapshot values themselves did not change.
+    bridgeStore.notify();
+    genuiPollDelayMs = Math.min(genuiPollDelayMs * 2, genuiPollMaxMs);
+    scheduleGenuiPoll();
+  }, genuiPollDelayMs);
+}
+
+function acquireGenuiPoll(): () => void {
+  genuiPollRefs += 1;
+  if (genuiPollRefs === 1) {
+    genuiPollTicks = 0;
+    genuiPollDelayMs = initialPollDelay();
+    scheduleGenuiPoll();
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    genuiPollRefs = Math.max(0, genuiPollRefs - 1);
+    if (genuiPollRefs === 0) {
+      if (genuiPollTimer !== null) {
+        clearTimeout(genuiPollTimer);
+        genuiPollTimer = null;
+      }
+      genuiPollTicks = 0;
+      genuiPollDelayMs = initialPollDelay();
+    }
+  };
+}
+
+/** Test hook: shorten poll timings (defaults stay 500ms base / 8000ms cap). */
+export function configureGenuiPollForTests(options: { baseMs?: number; maxMs?: number }): void {
+  if (typeof options.baseMs === "number") genuiPollBaseMs = options.baseMs;
+  if (typeof options.maxMs === "number") genuiPollMaxMs = options.maxMs;
+  if (genuiPollRefs === 0) {
+    genuiPollTicks = 0;
+    genuiPollDelayMs = initialPollDelay();
+  } else if (genuiPollDelayMs > genuiPollMaxMs) {
+    genuiPollDelayMs = genuiPollMaxMs;
+  }
+}
+
+/** Test hook: current poller refcount, next delay, and tick count. */
+export function getGenuiPollState(): { refs: number; delayMs: number; ticks: number } {
+  return { refs: genuiPollRefs, delayMs: genuiPollDelayMs, ticks: genuiPollTicks };
+}
+
+/** Test hook: acquire one poller lease (returns its release). */
+export function acquireGenuiPollForTests(): () => void {
+  return acquireGenuiPoll();
+}
+
+/**
+ * Pure decision used by the block: poll only when snapshots are readable, the
+ * bridge is unresolved, and the host exposes no real subscribe.
+ */
+export function shouldPollGenuiBridge(cache: BridgeCache, found: boolean): boolean {
+  return !found
+    && cache.provider != null
+    && cache.getSnapshot != null
+    && typeof cache.subscribe !== "function";
 }
 
 /* -------------------------------------------------------------------------- */
@@ -479,21 +628,36 @@ function GenuiBlockInner(props: Props) {
   const bridge = resolveGenuiBridge(cache.provider, cache.getSnapshot, props.host.id);
 
   const [, forceRefresh] = useState(0);
-
-  // Bounded light polling when we can read snapshots but genui has not shown up
-  // yet (e.g. still loading at startup). Each tick re-reads getSnapshot(); stops
-  // as soon as it is found or after GENUI_POLL_MAX_TRIES, and clears on unmount.
   const found = bridge != null;
-  const shouldPoll = !found && cache.provider != null && cache.getSnapshot != null;
+  const cacheSubscribe = cache.subscribe;
+
+  // Real subscription when the host store exposes one: keep it for the whole
+  // mounted lifetime (even once resolved) so disabling/uninstalling genui
+  // re-resolves and falls back to FallbackCode instead of going stale.
+  useEffect(() => {
+    if (typeof cacheSubscribe !== "function") return undefined;
+    let off: unknown;
+    try {
+      off = cacheSubscribe(() => forceRefresh((n) => n + 1));
+    } catch {
+      return undefined;
+    }
+    if (typeof off !== "function") return undefined;
+    return () => {
+      try {
+        (off as () => void)();
+      } catch {
+        // A throwing unsubscribe must not crash the bubble.
+      }
+    };
+  }, [cacheSubscribe]);
+
+  // Shared singleton backoff poller when snapshots are readable but the host
+  // exposes no subscribe and genui has not shown up yet.
+  const shouldPoll = shouldPollGenuiBridge(cache, found);
   useEffect(() => {
     if (!shouldPoll) return undefined;
-    let tries = 0;
-    const timer = setInterval(() => {
-      tries += 1;
-      forceRefresh((n) => n + 1);
-      if (tries >= GENUI_POLL_MAX_TRIES) clearInterval(timer);
-    }, GENUI_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
+    return acquireGenuiPoll();
   }, [shouldPoll]);
 
   if (bridge == null) return <FallbackCode segment={props.segment} theme={props.theme} />;
@@ -514,4 +678,9 @@ export const GenuiBubbleBlock = withPluginBoundary<Props>(
   "dsh-chat-bubble-genui-block",
   GenuiBlockInner,
   (props) => <FallbackCode segment={props.segment} theme={props.theme} />,
+  {
+    // A streaming block grows its code and eventually flips to complete; either
+    // change retries a transient render error instead of pinning FallbackCode.
+    resetKey: (props) => `${props.segment.fenceIndex}:${props.segment.complete ? 1 : 0}:${props.segment.code.length}`,
+  },
 );

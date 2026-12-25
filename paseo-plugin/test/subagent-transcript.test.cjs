@@ -1,9 +1,9 @@
 require('./register-typescript.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { statSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 const { constants, zstdCompressSync } = require('node:zlib');
 
@@ -17,6 +17,7 @@ const {
   findSubagentSessionLogPath,
   formatModelId,
   formatModelName,
+  isSubagentTranscriptReadFailure,
   parseSubagentTranscriptText,
   readSubagentTranscript,
   resolveDshHome,
@@ -29,6 +30,7 @@ const {
 const {
   createSubagentCardsService,
 } = require('../server/subagent-cards.ts');
+const {createTempDb} = require('./helpers/subagent-db-helper.cjs');
 
 function compressFrame(events) {
   const payload = events.map((ev) => JSON.stringify(ev)).join('\n') + '\n';
@@ -54,63 +56,19 @@ function writeSessionFile(dshHome, projectName, subagentId, fileName, content) {
   return filePath;
 }
 
-function createTempDb(t) {
-  const dir = makeTempDir(t, 'paseo-subagent-transcript-db-');
-  const dbPath = path.join(dir, 'paseo.db');
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
-    CREATE TABLE timeline_scopes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      agent_id TEXT NOT NULL,
-      subagent_id TEXT,
-      descriptor TEXT,
-      child_retired INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE timeline_rows (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      scope_id INTEGER NOT NULL,
-      seq_start INTEGER NOT NULL DEFAULT 0,
-      seq_end INTEGER NOT NULL,
-      item_type TEXT,
-      row TEXT,
-      retired_by INTEGER
-    );
-    CREATE TABLE timeline_text (
-      scope_id INTEGER NOT NULL,
-      seq_start INTEGER NOT NULL,
-      seq INTEGER NOT NULL,
-      text_json TEXT NOT NULL,
-      PRIMARY KEY (scope_id, seq_start, seq)
-    );
-  `);
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
-  t.after(() => {
-    try {
-      db.close();
-    } catch {
-      // Already closed.
+async function waitFor(predicate, timeoutMs = 2000) {
+  const startedAt = Date.now();
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
     }
-  });
-
-  const insertScope = ({ agentId, subagentId, descriptor }) => Number(
-    db.prepare(
-      'INSERT INTO timeline_scopes (agent_id, subagent_id, descriptor, child_retired) VALUES (?, ?, ?, 0)',
-    ).run(agentId, subagentId, JSON.stringify(descriptor)).lastInsertRowid,
-  );
-
-  const insertRow = ({ scopeId, seqStart, seqEnd, item, timestamp = '2026-12-25T00:00:00.000Z' }) => {
-    db.prepare(
-      'INSERT INTO timeline_rows (scope_id, seq_start, seq_end, item_type, row, retired_by) VALUES (?, ?, ?, ?, ?, NULL)',
-    ).run(scopeId, seqStart ?? seqEnd, seqEnd, item.type ?? null, JSON.stringify({ item, timestamp }));
-  };
-
-  const insertTextChunk = ({ scopeId, seqStart, seq, text }) => {
-    db.prepare(
-      'INSERT INTO timeline_text (scope_id, seq_start, seq, text_json) VALUES (?, ?, ?, ?)',
-    ).run(scopeId, seqStart, seq, JSON.stringify(text));
-  };
-
-  return { dir, dbPath, db, insertScope, insertRow, insertTextChunk };
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 test('resolves dshHome and keeps full model ids', () => {
@@ -212,7 +170,6 @@ test('decompresses concatenated multi-frame zstd logs and ignores trailing torn 
   assert.ok(full);
   assert.equal(full.model, 'ai/kimi-k3.2-flash');
   assert.equal(full.reasoningEffort, 'medium');
-  assert.equal(full.liveReply, '');
   assert.equal(full.chat.length, 2);
   assert.equal(full.chat[0].role, 'user');
   assert.equal(full.chat[0].text, 'First frame question');
@@ -549,21 +506,25 @@ test('caches transcripts by mtime and size, selects highest version, and refresh
   const first = readSubagentTranscript('sub-cache', { dshHome });
   assert.ok(first);
   assert.equal(first.model, 'ai/model-one');
-  // Mutating caller copy must not pollute the cache.
-  first.chat.push({ id: 'mut', role: 'assistant', text: 'mutated' });
+  // Cached transcript snapshots are frozen read-only data.
+  assert.equal(Object.isFrozen(first.chat), true);
+  assert.equal(Object.isFrozen(first), true);
 
   const cached = readSubagentTranscript('sub-cache', { dshHome });
   assert.ok(cached);
+  assert.equal(cached, first);
   assert.equal(cached.chat.length, 1);
   assert.equal(cached.model, 'ai/model-one');
 
-  // Rewrite with different content & size (and bump mtime explicitly to be filesystem-safe).
+  // Rewrite with different content & size (atomic replace changes the inode).
   const updated = compressFrame([
     { type: 'subagent/descriptor', data: { agentModel: 'ai/model-two' } },
     { type: 'user/message', data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'updated prompt text' }] } },
     { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'updated answer' }] } } },
   ]);
-  fs.writeFileSync(logPath, updated);
+  const updatedTmp = `${logPath}.updated`;
+  fs.writeFileSync(updatedTmp, updated);
+  fs.renameSync(updatedTmp, logPath);
   const future = new Date(Date.now() + 5000);
   fs.utimesSync(logPath, future, future);
 
@@ -572,10 +533,29 @@ test('caches transcripts by mtime and size, selects highest version, and refresh
   assert.equal(refreshed.model, 'ai/model-two');
   assert.equal(refreshed.chat.length, 2);
   assert.equal(refreshed.chat[1].text, 'updated answer');
+
+  // In-place rewrite (same inode, grown): the stale incremental offset lands mid-stream, so the
+  // reader must drop its state and reread from byte 0 instead of serving the stale cache forever.
+  const inPlace = compressFrame([
+    { type: 'subagent/descriptor', data: { agentModel: 'ai/model-three' } },
+    { type: 'user/message', data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'in-place prompt' }] } },
+    { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'in-place first answer' }] } } },
+    { type: 'assistant/message', data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: 'in-place second answer' }] } } },
+  ]);
+  assert.ok(inPlace.length > updated.length, 'in-place rewrite must be longer than the cached offset');
+  const inodeBefore = statSync(logPath).ino;
+  fs.writeFileSync(logPath, inPlace);
+  assert.equal(statSync(logPath).ino, inodeBefore, 'writeFileSync must keep the inode for this regression');
+  const grown = readSubagentTranscript('sub-cache', { dshHome });
+  assert.ok(grown);
+  assert.equal(grown.model, 'ai/model-three');
+  assert.equal(grown.chat.length, 2);
+  assert.equal(grown.chat[0].text, 'in-place prompt');
+  assert.equal(grown.chat[1].text, 'in-place first answer\n\nin-place second answer');
 });
 
-test('integrates transcript data with SQLite loader, fallback, and SubagentCardIndex upsert preservation', (t) => {
-  const { dbPath, insertScope, insertRow, insertTextChunk } = createTempDb(t);
+test('integrates transcript data with SQLite loader, fallback, and SubagentCardIndex upsert preservation', async (t) => {
+  const { db, dbPath, insertScope, insertRow, insertTextChunk } = createTempDb(t);
   const dshHome = makeTempDir(t, 'paseo-subagent-dsh-home-');
   clearSubagentTranscriptCache();
 
@@ -653,7 +633,6 @@ test('integrates transcript data with SQLite loader, fallback, and SubagentCardI
   assert.ok(withLog);
   assert.equal(withLog.model, 'ai/kimi-k3.2-flash');
   assert.equal(withLog.reasoningEffort, 'high');
-  assert.equal(withLog.liveReply, '');
   assert.equal(withLog.chat.length, 2);
   assert.equal(withLog.lastOutput, 'Clean final reply from zstd');
   assert.equal(withLog.activity, 'Clean final reply from zstd');
@@ -662,7 +641,6 @@ test('integrates transcript data with SQLite loader, fallback, and SubagentCardI
   assert.ok(noLog);
   assert.equal(noLog.model, '');
   assert.equal(noLog.reasoningEffort, '');
-  assert.equal(noLog.liveReply, '');
   assert.deepEqual(noLog.entries.map((e) => e.kind), ['reasoning', 'message']);
   assert.deepEqual(noLog.chat.map((c) => c.role), ['user', 'assistant']);
   assert.equal(noLog.chat[0].text, 'Fallback user prompt');
@@ -703,7 +681,7 @@ test('integrates transcript data with SQLite loader, fallback, and SubagentCardI
   assert.equal(labeled.model, 'magpie/group/flash');
   assert.equal(labeled.reasoningEffort, 'max');
 
-  // SubagentCardIndex upsert preserves model/reasoningEffort/chat/liveReply before debounced DB reload.
+  // SubagentCardIndex upsert reloads the DB card while preserving transcript-derived fields.
   const service = createSubagentCardsService({ dbPath, dshHome, pollMs: 60_000, debounceMs: 500 });
   t.after(() => service.dispose());
   service.refreshAll(false);
@@ -711,6 +689,10 @@ test('integrates transcript data with SQLite loader, fallback, and SubagentCardI
   const events = [];
   const detach = service.subscribe((ev) => events.push(ev));
   t.after(detach);
+  await flushMicrotasks();
+
+  // Make the DB descriptor differ from the cached card so the reload broadcasts an upsert.
+  db.prepare("UPDATE timeline_scopes SET descriptor = json_set(descriptor, '$.updatedAt', '2026-12-25T00:01:00.000Z') WHERE id = ?").run(scope1);
 
   service.handleEvent({
     type: 'agent.provider_subagents.update',
@@ -730,12 +712,318 @@ test('integrates transcript data with SQLite loader, fallback, and SubagentCardI
     },
   });
 
+  await waitFor(() => events.some((e) => e.type === 'upsert' && e.item.subagentId === 'child-with-log'));
   const upsertEvent = events.find((e) => e.type === 'upsert' && e.item.subagentId === 'child-with-log');
   assert.ok(upsertEvent);
   assert.equal(subagentInfoSchema.safeParse(upsertEvent.item).success, true);
-  assert.equal(upsertEvent.item.title, 'Updated live title');
+  assert.equal(upsertEvent.item.title, 'With log');
+  assert.equal(upsertEvent.item.status, 'completed');
+  assert.equal(upsertEvent.item.updatedAt, '2026-12-25T00:01:00.000Z');
   assert.equal(upsertEvent.item.model, 'ai/kimi-k3.2-flash');
   assert.equal(upsertEvent.item.reasoningEffort, 'high');
   assert.equal(upsertEvent.item.chat.length, 2);
-  assert.equal(upsertEvent.item.liveReply, '');
+
+  detach();
+  service.dispose();
+});
+
+test('H5: incrementally parses JSONL transcripts only after complete lines and returns frozen results', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const firstLine = JSON.stringify({
+    type: 'user/message',
+    data: {
+      id: 'u-h5-1',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'First line without newline' }],
+    },
+  });
+  const logPath = writeSessionFile(dshHome, 'proj-h5', 'sub-jsonl-h5', 'session.v4.jsonl', firstLine);
+
+  const pending = readSubagentTranscript('sub-jsonl-h5', { dshHome });
+  assert.ok(pending);
+  assert.equal(isSubagentTranscriptReadFailure(pending), false);
+  assert.equal(pending.chat.length, 0);
+
+  const secondLine = JSON.stringify({
+    type: 'assistant/message',
+    data: {
+      turn: 1,
+      step: 1,
+      message: { content: [{ type: 'text', text: 'Second line answer' }] },
+    },
+  });
+  fs.appendFileSync(logPath, `\n${secondLine}\n`);
+
+  const parsed = readSubagentTranscript('sub-jsonl-h5', { dshHome });
+  assert.ok(parsed);
+  assert.equal(isSubagentTranscriptReadFailure(parsed), false);
+  assert.equal(parsed.chat.length, 2);
+  assert.equal(parsed.chat[0].text, 'First line without newline');
+  assert.equal(parsed.chat[1].text, 'Second line answer');
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.equal(Object.isFrozen(parsed.chat), true);
+});
+
+test('H5: incrementally reads appended zstd frames as a new frozen snapshot', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const logPath = writeSessionFile(dshHome, 'proj-h5z', 'sub-zstd-h5', 'session.v4.jsonl.zstd', Buffer.concat([
+    compressFrame([
+      { type: 'subagent/descriptor', data: { agentModel: 'ai/model-z1' } },
+    ]),
+    compressFrame([
+      { type: 'user/message', data: { id: 'u-z1', source: { kind: 'user' }, content: [{ type: 'text', text: 'zstd first question' }] } },
+      { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'zstd first answer' }] } } },
+    ]),
+  ]));
+
+  const first = readSubagentTranscript('sub-zstd-h5', { dshHome });
+  assert.ok(first);
+  assert.equal(isSubagentTranscriptReadFailure(first), false);
+  assert.equal(first.chat.length, 2);
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(Object.isFrozen(first.chat), true);
+
+  const thirdFrame = compressFrame([
+    {
+      type: 'assistant/message',
+      data: {
+        turn: 2,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'third frame reply' }] },
+      },
+    },
+  ]);
+  fs.appendFileSync(logPath, thirdFrame);
+
+  const second = readSubagentTranscript('sub-zstd-h5', { dshHome });
+  assert.ok(second);
+  assert.equal(isSubagentTranscriptReadFailure(second), false);
+  assert.notEqual(second, first);
+  assert.equal(second.chat.length, 3);
+  assert.equal(second.chat[2].text, 'third frame reply');
+  assert.equal(Object.isFrozen(second), true);
+  assert.equal(Object.isFrozen(second.chat), true);
+});
+
+test('H5: returns a transcript object instead of throwing when the log is truncated', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const lines = [];
+  for (let i = 1; i <= 40; i += 1) {
+    lines.push(JSON.stringify({
+      type: 'user/message',
+      data: {
+        id: `u-trunc-${i}`,
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `message ${i} ${'x'.repeat(100)}` }],
+      },
+    }));
+  }
+  const logPath = writeSessionFile(
+    dshHome,
+    'proj-trunc',
+    'sub-trunc-h5',
+    'session.v4.jsonl',
+    `${lines.join('\n')}\n`,
+  );
+
+  const first = readSubagentTranscript('sub-trunc-h5', { dshHome });
+  assert.ok(first);
+  assert.equal(isSubagentTranscriptReadFailure(first), false);
+  assert.ok(first.chat.length >= 1);
+
+  fs.truncateSync(logPath, 10);
+  let second;
+  assert.doesNotThrow(() => {
+    second = readSubagentTranscript('sub-trunc-h5', { dshHome });
+  });
+  assert.ok(second);
+  assert.equal(isSubagentTranscriptReadFailure(second), false);
+});
+
+test('H5: clears large cached transcripts and keeps reading under the byte budget', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const bigText = 'b'.repeat(2_000_000);
+  const logPath = writeSessionFile(
+    dshHome,
+    'proj-big',
+    'sub-big-h5',
+    'session.v4.jsonl',
+    `${JSON.stringify({
+      type: 'user/message',
+      data: {
+        id: 'u-big',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: bigText }],
+      },
+    })}\n`,
+  );
+  assert.ok(fs.statSync(logPath).size > 2_000_000);
+
+  const first = readSubagentTranscript('sub-big-h5', { dshHome });
+  assert.ok(first);
+  assert.equal(isSubagentTranscriptReadFailure(first), false);
+  assert.equal(first.chat.length, 1);
+  assert.equal(first.chat[0].text.length, 20000);
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(Object.isFrozen(first.chat), true);
+
+  clearSubagentTranscriptCache();
+  const second = readSubagentTranscript('sub-big-h5', { dshHome });
+  assert.ok(second);
+  assert.equal(isSubagentTranscriptReadFailure(second), false);
+  assert.notEqual(second, first);
+  assert.equal(second.chat.length, 1);
+  assert.equal(second.chat[0].text.length, 20000);
+  assert.equal(second.chat[0].text, first.chat[0].text);
+});
+
+test('scans and skips zstd skippable frames', () => {
+  const frame = compressFrame([
+    {
+      type: 'user/message',
+      data: {
+        id: 'u-skip',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Visible after skippable frame' }],
+      },
+    },
+  ]);
+  const payload = Buffer.from('skip', 'utf8');
+  const skippable = Buffer.alloc(8 + payload.length);
+  skippable.writeUInt32LE(0x184d2a50, 0);
+  skippable.writeUInt32LE(payload.length, 4);
+  payload.copy(skippable, 8);
+
+  const concat = Buffer.concat([skippable, frame]);
+  const scan = scanZstdFrames(concat);
+  assert.equal(scan.frames.length, 2);
+  assert.equal(scan.frames[0].skippable, true);
+  assert.equal(scan.tornStart, undefined);
+
+  const parsed = parseSubagentTranscriptText(decompressConcatZstd(concat).toString('utf8'));
+  assert.equal(parsed.chat.length, 1);
+  assert.equal(parsed.chat[0].text, 'Visible after skippable frame');
+});
+
+test('invalidates cache on same-size in-place rewrite when mtime changes', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const lineOne = `${JSON.stringify({ type: 'request/context', data: { model: 'm/one' } })}\n`;
+  const lineTwo = `${JSON.stringify({ type: 'request/context', data: { model: 'm/two' } })}\n`;
+  assert.equal(Buffer.byteLength(lineOne), Buffer.byteLength(lineTwo));
+
+  const logPath = writeSessionFile(dshHome, 'proj-same-size', 'sub-same-size', 'session.v4.jsonl', lineOne);
+  const first = readSubagentTranscript('sub-same-size', { dshHome });
+  assert.ok(first);
+  assert.equal(first.model, 'm/one');
+
+  fs.writeFileSync(logPath, lineTwo);
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(logPath, future, future);
+
+  const second = readSubagentTranscript('sub-same-size', { dshHome });
+  assert.ok(second);
+  assert.equal(second.model, 'm/two');
+});
+
+test('StringDecoder preserves multi-byte UTF-8 characters split across JSONL chunks', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const line = `${JSON.stringify({
+    type: 'user/message',
+    data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '你好👋' }] },
+  })}\n`;
+  const fullBuf = Buffer.from(line, 'utf8');
+  const emojiOffset = fullBuf.indexOf(Buffer.from('👋', 'utf8'));
+  assert.ok(emojiOffset > 0);
+  const cut = emojiOffset + 2;
+
+  const logPath = writeSessionFile(dshHome, 'proj-utf8', 'sub-utf8-split', 'session.v4.jsonl', fullBuf.subarray(0, cut));
+  const first = readSubagentTranscript('sub-utf8-split', { dshHome });
+  assert.ok(first);
+  assert.equal(first.chat.length, 0);
+
+  fs.appendFileSync(logPath, fullBuf.subarray(cut));
+  const second = readSubagentTranscript('sub-utf8-split', { dshHome });
+  assert.ok(second);
+  assert.equal(second.chat.length, 1);
+  assert.equal(second.chat[0].text, '你好👋');
+  assert.equal(second.chat[0].text.includes('\uFFFD'), false);
+});
+
+test('keeps earlier decompressed zstd frames when a later frame fails to decompress', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const logPath = writeSessionFile(dshHome, 'proj-zstd-corrupt', 'sub-zstd-corrupt', 'session.v4.jsonl.zstd', Buffer.concat([
+    compressFrame([
+      { type: 'user/message', data: { id: 'u-a', source: { kind: 'user' }, content: [{ type: 'text', text: 'frame A question' }] } },
+    ]),
+    compressFrame([
+      { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'frame B answer' }] } } },
+    ]),
+  ]));
+  const first = readSubagentTranscript('sub-zstd-corrupt', { dshHome });
+  assert.ok(first);
+  assert.equal(first.chat.length, 2);
+
+  const frameC = compressFrame([
+    { type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [{ type: 'text', text: 'frame C answer' }] } } },
+  ]);
+  // Valid frame/block structure so scanZstdFrames accepts it, but corrupted payload/checksum bytes
+  // so zstdDecompressSync fails on this single frame.
+  const corruptFrame = compressFrame([
+    { type: 'assistant/message', data: { turn: 3, step: 1, message: { content: [{ type: 'text', text: 'corrupted frame payload should never appear' }] } } },
+  ]);
+  corruptFrame[corruptFrame.length - 6] ^= 0xff;
+  corruptFrame[corruptFrame.length - 7] ^= 0xff;
+  fs.appendFileSync(logPath, Buffer.concat([frameC, corruptFrame]));
+
+  let third;
+  assert.doesNotThrow(() => {
+    third = readSubagentTranscript('sub-zstd-corrupt', { dshHome });
+  });
+  assert.ok(third);
+  assert.equal(isSubagentTranscriptReadFailure(third), false);
+  assert.equal(third.chat.some((turn) => turn.text.includes('frame C answer')), true);
+  assert.equal(third.chat.some((turn) => turn.text.includes('corrupted frame payload')), false);
+});
+
+test('resets transcript cache and accumulator when JSONL file is truncated to zero', (t) => {
+  const dshHome = makeTempDir(t);
+  clearSubagentTranscriptCache();
+
+  const initial = [
+    JSON.stringify({ type: 'user/message', data: { id: 'u-t1', source: { kind: 'user' }, content: [{ type: 'text', text: 'first q' }] } }),
+    JSON.stringify({ type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'first a' }] } } }),
+  ].join('\n') + '\n';
+  const logPath = writeSessionFile(dshHome, 'proj-trunc0', 'sub-trunc-zero', 'session.v4.jsonl', initial);
+
+  const first = readSubagentTranscript('sub-trunc-zero', { dshHome });
+  assert.ok(first);
+  assert.equal(first.chat.length, 2);
+
+  fs.truncateSync(logPath, 0);
+  const afterTruncate = readSubagentTranscript('sub-trunc-zero', { dshHome });
+  assert.ok(afterTruncate);
+  assert.equal(afterTruncate.chat.length, 0);
+
+  fs.appendFileSync(logPath, `${JSON.stringify({
+    type: 'user/message',
+    data: { id: 'u-t2', source: { kind: 'user' }, content: [{ type: 'text', text: 'after truncate' }] },
+  })}\n`);
+  const afterAppend = readSubagentTranscript('sub-trunc-zero', { dshHome });
+  assert.ok(afterAppend);
+  assert.equal(afterAppend.chat.length, 1);
+  assert.equal(afterAppend.chat[0].text, 'after truncate');
 });

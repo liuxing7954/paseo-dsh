@@ -3,20 +3,23 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
+const { constants, zstdCompressSync } = require('node:zlib');
 
 const {
   DSH_PROVIDER_ID,
+  subagentCardKey,
   subagentCardsSnapshotRpc,
   subagentCardsSubscription,
 } = require('../shared/subagents-api.ts');
 const {
   dedupeSnapshotText,
+  isSubagentCardsLoadFailure,
   loadAllSubagentCards,
   loadDeltaSubagentCards,
   loadSingleSubagentCard,
   mapSubagentStatus,
+  resetSubagentDbConnections,
   resolvePaseoDbPath,
   summarizeToolCall,
 } = require('../server/subagent-cards-db.ts');
@@ -24,77 +27,10 @@ const {
   createSubagentCardsService,
   registerSubagentCards,
 } = require('../server/subagent-cards.ts');
-
-function createTempDb(t, { withChildRetired = true, withTimelineText = true } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-subagent-cards-'));
-  const dbPath = path.join(dir, 'paseo.db');
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
-    CREATE TABLE timeline_scopes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      agent_id TEXT NOT NULL,
-      subagent_id TEXT,
-      descriptor TEXT${withChildRetired ? ',\n      child_retired INTEGER NOT NULL DEFAULT 0' : ''}
-    );
-    CREATE TABLE timeline_rows (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      scope_id INTEGER NOT NULL,
-      seq_start INTEGER NOT NULL DEFAULT 0,
-      seq_end INTEGER NOT NULL,
-      item_type TEXT,
-      row TEXT,
-      retired_by INTEGER
-    );
-    CREATE INDEX idx_timeline_rows_scope ON timeline_rows(scope_id, seq_end);
-    ${withTimelineText ? `
-    CREATE TABLE timeline_text (
-      scope_id INTEGER NOT NULL,
-      seq_start INTEGER NOT NULL,
-      seq INTEGER NOT NULL,
-      text_json TEXT NOT NULL,
-      PRIMARY KEY (scope_id, seq_start, seq)
-    );` : ''}
-  `);
-
-  t.after(() => {
-    try {
-      db.close();
-    } catch {
-      // Already closed by test.
-    }
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  const insertScope = ({ agentId, subagentId, descriptor, childRetired = 0 }) => {
-    if (withChildRetired) {
-      return Number(
-        db.prepare(
-          'INSERT INTO timeline_scopes (agent_id, subagent_id, descriptor, child_retired) VALUES (?, ?, ?, ?)',
-        ).run(agentId, subagentId, JSON.stringify(descriptor), childRetired).lastInsertRowid,
-      );
-    }
-    return Number(
-      db.prepare(
-        'INSERT INTO timeline_scopes (agent_id, subagent_id, descriptor) VALUES (?, ?, ?)',
-      ).run(agentId, subagentId, JSON.stringify(descriptor)).lastInsertRowid,
-    );
-  };
-
-  const insertRow = ({ scopeId, seqStart, seqEnd, item, timestamp = '2026-12-24T10:00:00.000Z', retiredBy = null }) => {
-    const start = seqStart ?? seqEnd;
-    db.prepare(
-      'INSERT INTO timeline_rows (scope_id, seq_start, seq_end, item_type, row, retired_by) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(scopeId, start, seqEnd, item.type ?? null, JSON.stringify({ item, timestamp }), retiredBy);
-  };
-
-  const insertTextChunk = ({ scopeId, seqStart, seq, text }) => {
-    db.prepare(
-      'INSERT INTO timeline_text (scope_id, seq_start, seq, text_json) VALUES (?, ?, ?, ?)',
-    ).run(scopeId, seqStart, seq, JSON.stringify(text));
-  };
-
-  return { dir, dbPath, db, insertScope, insertRow, insertTextChunk };
-}
+const {
+  clearSubagentTranscriptCache,
+} = require('../server/subagent-transcript.ts');
+const { createTempDb } = require('./helpers/subagent-db-helper.cjs');
 
 function createMockServer() {
   const handlers = new Map();
@@ -151,12 +87,31 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const startedAt = Date.now();
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 test('full snapshot filters to DSH provider and maps nested subagent fields accurately', (t) => {
   const { dbPath, insertScope, insertRow } = createTempDb(t);
 
   const missingDb = resolvePaseoDbPath({ PASEO_HOME: path.join(os.tmpdir(), 'nonexistent-paseo-home-xyz') });
-  assert.deepEqual(loadAllSubagentCards(missingDb), []);
-  assert.equal(loadSingleSubagentCard(missingDb, 'a', 'b'), null);
+  const missingAll = loadAllSubagentCards(missingDb);
+  assert.equal(isSubagentCardsLoadFailure(missingAll), true);
+  assert.equal(missingAll.reason, 'db-unavailable');
+  const missingSingle = loadSingleSubagentCard(missingDb, 'a', 'b');
+  assert.equal(isSubagentCardsLoadFailure(missingSingle), true);
+  assert.equal(missingSingle.reason, 'db-unavailable');
 
   // Root DSH child
   const scope1 = insertScope({
@@ -575,7 +530,7 @@ test('maps all subagent statuses consistently', () => {
 });
 
 test('RPC and subscription handlers validate wire schemas and stop pushing after cleanup or abort', async (t) => {
-  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const { db, dbPath, insertScope, insertRow } = createTempDb(t);
   const scopeId = insertScope({
     agentId: 'root-h',
     subagentId: 'child-h',
@@ -632,10 +587,14 @@ test('RPC and subscription handlers validate wire schemas and stop pushing after
     },
   });
 
+  await flushMicrotasks();
   assert.equal(events1.length, 1);
   assert.equal(events1[0].type, 'snapshot');
   assert.equal(events2.length, 1);
   assert.equal(events2[0].type, 'snapshot');
+
+  // Force the cached DB card to differ so handleEvent's DB reload broadcasts an upsert.
+  db.prepare("UPDATE timeline_scopes SET descriptor = json_set(descriptor, '$.status', 'completed') WHERE id = ?").run(scopeId);
 
   // Trigger live upsert
   fakePaseo.emit({
@@ -656,13 +615,20 @@ test('RPC and subscription handlers validate wire schemas and stop pushing after
     },
   });
 
-  assert.equal(events1.length, 2);
+  await waitFor(() => events1.some((event) => event.type === 'upsert' && event.item.subagentId === 'child-h'));
+  await wait(60);
+  const upserts1 = events1.filter((event) => event.type === 'upsert' && event.item.subagentId === 'child-h');
+  assert.ok(upserts1.length >= 1);
+  assert.equal(upserts1.every((event) => event.item.title === 'Handler child'), true);
+  assert.equal(upserts1.every((event) => event.item.lastOutput === 'Initial output'), true);
+  assert.equal(events1.some((event) => event.item?.title === 'Updated title'), false);
   assert.equal(events1[1].type, 'upsert');
-  assert.equal(events1[1].item.title, 'Updated title');
-  assert.equal(events1[1].item.lastOutput, 'Initial output');
-  assert.equal(events2.length, 2);
+  assert.equal(events1[1].item.title, 'Handler child');
+  assert.equal(events2.some((event) => event.type === 'upsert' && event.item.title === 'Handler child'), true);
 
   // Detach both subscribers
+  const detachedCount1 = events1.length;
+  const detachedCount2 = events2.length;
   cleanup1();
   abortController.abort();
 
@@ -684,8 +650,10 @@ test('RPC and subscription handlers validate wire schemas and stop pushing after
     },
   });
 
-  assert.equal(events1.length, 2);
-  assert.equal(events2.length, 2);
+  await flushMicrotasks();
+  await wait(60);
+  assert.equal(events1.length, detachedCount1);
+  assert.equal(events2.length, detachedCount2);
 });
 
 test('observeEvents merges upsert, debounced timeline reload, remove, and disposes cleanly', async (t) => {
@@ -705,6 +673,7 @@ test('observeEvents merges upsert, debounced timeline reload, remove, and dispos
     service.dispose();
   });
 
+  await flushMicrotasks();
   assert.equal(events.length, 1);
   assert.equal(events[0].type, 'snapshot');
   assert.equal(events[0].items.length, 0);
@@ -763,6 +732,7 @@ test('observeEvents merges upsert, debounced timeline reload, remove, and dispos
     },
   });
 
+  await waitFor(() => events.some((event) => event.type === 'upsert' && event.item.subagentId === 'child-e'));
   assert.equal(events.length, 2);
   assert.equal(events[1].type, 'upsert');
   assert.equal(events[1].item.toolCount, 0);
@@ -785,7 +755,7 @@ test('observeEvents merges upsert, debounced timeline reload, remove, and dispos
     subagentId: 'child-e',
   });
 
-  await wait(80);
+  await waitFor(() => events.some((event) => event.type === 'upsert' && event.item.toolCount === 1));
   const afterTimeline = service.getSnapshot();
   assert.equal(afterTimeline.length, 1);
   assert.equal(afterTimeline[0].toolCount, 1);
@@ -794,10 +764,13 @@ test('observeEvents merges upsert, debounced timeline reload, remove, and dispos
   assert.equal(events[events.length - 1].item.toolCount, 1);
 
   // Delta reload picks up non-running scope updates only when updatedAt changes.
-  const deltaEmpty = loadDeltaSubagentCards(dbPath, new Map([['root-e:child-e', afterTimeline[0]]]));
+  const deltaEmpty = loadDeltaSubagentCards(
+    dbPath,
+    new Map([[subagentCardKey('root-e', 'child-e'), afterTimeline[0]]]),
+  );
   assert.equal(deltaEmpty.upserts.length, 1, 'running scope is rechecked in delta load');
 
-  // Remove event clears cache.
+  // Remove event clears cache and broadcasts a remove event.
   fakePaseo.emit({
     type: 'agent.provider_subagents.update',
     payload: {
@@ -806,9 +779,644 @@ test('observeEvents merges upsert, debounced timeline reload, remove, and dispos
       subagentId: 'child-e',
     },
   });
+  await waitFor(() => events.some((event) => event.type === 'remove'));
   assert.equal(service.getSnapshot().length, 0);
+  assert.deepEqual(events[events.length - 1], {
+    type: 'remove',
+    parentAgentId: 'root-e',
+    subagentId: 'child-e',
+  });
 
   service.dispose();
   assert.equal(fakePaseo.unsubscribed, 1);
   assert.equal(fakePaseo.released, 1);
+  assert.doesNotThrow(() => service.dispose());
+});
+
+test('C1: DB open failures become read-failed sentinels instead of throwing', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-subagent-db-dir-'));
+  t.after(() => {
+    resetSubagentDbConnections();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  let allResult;
+  assert.doesNotThrow(() => {
+    allResult = loadAllSubagentCards(dir);
+  });
+  assert.equal(isSubagentCardsLoadFailure(allResult), true);
+  assert.equal(allResult.reason, 'read-failed');
+  assert.equal(typeof allResult.error, 'string');
+
+  let singleResult;
+  assert.doesNotThrow(() => {
+    singleResult = loadSingleSubagentCard(dir, 'root-c1', 'child-c1');
+  });
+  assert.equal(isSubagentCardsLoadFailure(singleResult), true);
+  assert.equal(singleResult.reason, 'read-failed');
+
+  let deltaResult;
+  assert.doesNotThrow(() => {
+    deltaResult = loadDeltaSubagentCards(dir, new Map());
+  });
+  assert.equal(isSubagentCardsLoadFailure(deltaResult), true);
+  assert.equal(deltaResult.reason, 'read-failed');
+});
+
+test('C2: refresh failures keep cached cards instead of clearing the snapshot', (t) => {
+  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const scopeId = insertScope({
+    agentId: 'root-c2',
+    subagentId: 'child-c2',
+    descriptor: {
+      id: 'child-c2',
+      parentAgentId: 'root-c2',
+      provider: DSH_PROVIDER_ID,
+      title: 'Cached child',
+      status: 'completed',
+    },
+  });
+  insertRow({
+    scopeId,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'c2-msg', text: 'Cached output' },
+  });
+
+  const service = createSubagentCardsService({ dbPath, pollMs: 60_000 });
+  t.after(() => service.dispose());
+  service.refreshAll(false);
+  assert.equal(service.getSnapshot().length, 1);
+
+  const movedPath = `${dbPath}.moved`;
+  fs.renameSync(dbPath, movedPath);
+  t.after(() => {
+    if (fs.existsSync(movedPath) && !fs.existsSync(dbPath)) {
+      fs.renameSync(movedPath, dbPath);
+    }
+  });
+
+  service.refreshDelta();
+  service.refreshAll();
+  assert.equal(service.getSnapshot().length, 1);
+  assert.equal(service.getSnapshot()[0].subagentId, 'child-c2');
+
+  fs.renameSync(movedPath, dbPath);
+  service.dispose();
+});
+
+test('H3: broadcasts remove events for retired scopes, remove payloads, and delta removals', async (t) => {
+  const { db, dbPath, insertScope, insertRow } = createTempDb(t);
+  const service = createSubagentCardsService({ dbPath, pollMs: 60_000, debounceMs: 20 });
+  t.after(() => service.dispose());
+  const parentAgentId = 'root-h3';
+  const events = [];
+  const detach = service.subscribe((event) => {
+    events.push(event);
+  });
+
+  await flushMicrotasks();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'snapshot');
+  assert.equal(events[0].items.length, 0);
+
+  // Retiring a scope in the DB makes refreshAll broadcast a remove.
+  const scope1 = insertScope({
+    agentId: parentAgentId,
+    subagentId: 'child-h3-1',
+    descriptor: {
+      id: 'child-h3-1',
+      parentAgentId,
+      provider: DSH_PROVIDER_ID,
+      title: 'H3 child 1',
+      status: 'running',
+    },
+  });
+  insertRow({
+    scopeId: scope1,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'h3-1', text: 'H3 output 1' },
+  });
+  service.refreshAll();
+  await waitFor(() => events.some((event) => event.type === 'upsert' && event.item.subagentId === 'child-h3-1'));
+  assert.equal(service.getSnapshot().length, 1);
+
+  db.prepare('UPDATE timeline_scopes SET child_retired = 1 WHERE id = ?').run(scope1);
+  service.refreshAll();
+  await waitFor(() => events.some((event) => (
+    event.type === 'remove'
+    && event.parentAgentId === parentAgentId
+    && event.subagentId === 'child-h3-1'
+  )));
+  assert.equal(service.getSnapshot().length, 0);
+
+  // A remove payload event also broadcasts a remove.
+  const scope2 = insertScope({
+    agentId: parentAgentId,
+    subagentId: 'child-h3-2',
+    descriptor: {
+      id: 'child-h3-2',
+      parentAgentId,
+      provider: DSH_PROVIDER_ID,
+      title: 'H3 child 2',
+      status: 'running',
+    },
+  });
+  insertRow({
+    scopeId: scope2,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'h3-2', text: 'H3 output 2' },
+  });
+  service.refreshAll();
+  await waitFor(() => events.some((event) => event.type === 'upsert' && event.item.subagentId === 'child-h3-2'));
+
+  service.handleEvent({
+    type: 'agent.provider_subagents.update',
+    payload: { kind: 'remove', parentAgentId, subagentId: 'child-h3-2' },
+  });
+  await waitFor(() => events.some((event) => (
+    event.type === 'remove'
+    && event.parentAgentId === parentAgentId
+    && event.subagentId === 'child-h3-2'
+  )));
+  assert.equal(service.getSnapshot().length, 0);
+
+  // Deleting the DB row makes refreshDelta broadcast a remove for the missing key.
+  const scope3 = insertScope({
+    agentId: parentAgentId,
+    subagentId: 'child-h3-3',
+    descriptor: {
+      id: 'child-h3-3',
+      parentAgentId,
+      provider: DSH_PROVIDER_ID,
+      title: 'H3 child 3',
+      status: 'running',
+    },
+  });
+  insertRow({
+    scopeId: scope3,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'h3-3', text: 'H3 output 3' },
+  });
+  service.refreshAll();
+  await waitFor(() => events.some((event) => event.type === 'upsert' && event.item.subagentId === 'child-h3-3'));
+
+  db.prepare('DELETE FROM timeline_scopes WHERE id = ?').run(scope3);
+  service.refreshDelta();
+  await waitFor(() => events.some((event) => (
+    event.type === 'remove'
+    && event.parentAgentId === parentAgentId
+    && event.subagentId === 'child-h3-3'
+  )));
+  assert.deepEqual(events[events.length - 1], {
+    type: 'remove',
+    parentAgentId,
+    subagentId: 'child-h3-3',
+  });
+
+  detach();
+  service.dispose();
+});
+
+test('H6: polling stops when the last subscriber leaves and restarts on subscribe', async (t) => {
+  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const service = createSubagentCardsService({ dbPath, pollMs: 20 });
+  t.after(() => service.dispose());
+  service.ensureStarted();
+
+  const cleanup1 = service.subscribe(() => {});
+  await wait(60);
+  cleanup1();
+  await wait(60);
+
+  const scopeId = insertScope({
+    agentId: 'root-h6',
+    subagentId: 'child-h6',
+    descriptor: {
+      id: 'child-h6',
+      parentAgentId: 'root-h6',
+      provider: DSH_PROVIDER_ID,
+      title: 'Poll child',
+      status: 'running',
+    },
+  });
+  insertRow({
+    scopeId,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'h6-msg', text: 'Poll output' },
+  });
+
+  await wait(80);
+  assert.equal(service.getSnapshot().length, 0);
+
+  const cleanup2 = service.subscribe(() => {});
+  await waitFor(() => service.getSnapshot().length === 1);
+  await wait(60);
+  assert.equal(service.getSnapshot().length, 1);
+
+  cleanup2();
+  service.dispose();
+});
+
+test('M10: isolates synchronous and asynchronous observer push failures', async (t) => {
+  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const scopeId = insertScope({
+    agentId: 'root-m10',
+    subagentId: 'child-m10',
+    descriptor: {
+      id: 'child-m10',
+      parentAgentId: 'root-m10',
+      provider: DSH_PROVIDER_ID,
+      title: 'M10 child',
+      status: 'running',
+    },
+  });
+  insertRow({
+    scopeId,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'm10-msg', text: 'M10 output' },
+  });
+
+  const service = createSubagentCardsService({ dbPath, pollMs: 60_000, debounceMs: 25 });
+  const cleanups = [];
+  t.after(() => {
+    for (const cleanup of cleanups) cleanup();
+    service.dispose();
+  });
+
+  service.refreshAll(false);
+  assert.equal(service.getSnapshot().length, 1);
+
+  const bEvents = [];
+  let syncThrows = 0;
+  cleanups.push(service.subscribe(() => {
+    syncThrows += 1;
+    throw new Error('sync observer failure');
+  }));
+  cleanups.push(service.subscribe((event) => {
+    bEvents.push(event);
+  }));
+
+  await flushMicrotasks();
+  assert.equal(bEvents.length, 1);
+  assert.equal(bEvents[0].type, 'snapshot');
+  assert.ok(syncThrows >= 1);
+
+  service.handleEvent({ kind: 'remove', parentAgentId: 'root-m10', subagentId: 'child-m10' });
+  await waitFor(() => bEvents.some((event) => (
+    event.type === 'remove'
+    && event.parentAgentId === 'root-m10'
+    && event.subagentId === 'child-m10'
+  )));
+  assert.equal(service.getSnapshot().length, 0);
+
+  // Refill the cache and verify an async-rejecting observer is also isolated.
+  service.refreshAll(false);
+  assert.equal(service.getSnapshot().length, 1);
+  let asyncRejects = 0;
+  cleanups.push(service.subscribe(() => {
+    asyncRejects += 1;
+    return Promise.reject(new Error('async observer failure'));
+  }));
+
+  service.handleEvent({ kind: 'remove', parentAgentId: 'root-m10', subagentId: 'child-m10' });
+  await waitFor(() => bEvents.filter((event) => (
+    event.type === 'remove'
+    && event.parentAgentId === 'root-m10'
+    && event.subagentId === 'child-m10'
+  )).length >= 2);
+  await wait(10);
+  assert.ok(asyncRejects >= 1);
+  assert.equal(service.getSnapshot().length, 0);
+
+  service.dispose();
+});
+
+test('M14: an empty transcript chat keeps the SQLite chat turns', (t) => {
+  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-subagent-m14-'));
+  t.after(() => {
+    clearSubagentTranscriptCache();
+    fs.rmSync(dshHome, { recursive: true, force: true });
+  });
+
+  const scopeId = insertScope({
+    agentId: 'root-m14',
+    subagentId: 'child-m14',
+    descriptor: {
+      id: 'child-m14',
+      parentAgentId: 'root-m14',
+      provider: DSH_PROVIDER_ID,
+      title: 'M14 child',
+      status: 'completed',
+      updatedAt: '2026-12-25T00:00:00.000Z',
+    },
+  });
+  insertRow({
+    scopeId,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'm14-db', text: 'SQLite chat text' },
+  });
+
+  const sessionDir = path.join(dshHome, 'sessions', 'proj-m14', 'child-m14');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const payload = `${JSON.stringify({
+    type: 'subagent/descriptor',
+    data: { agentProvider: 'magpie', agentModel: 'group/flash', label: 'M14 label' },
+  })}\n`;
+  fs.writeFileSync(
+    path.join(sessionDir, 'session.v4.jsonl.zstd'),
+    zstdCompressSync(Buffer.from(payload, 'utf8'), {
+      params: { [constants.ZSTD_c_checksumFlag]: 1 },
+    }),
+  );
+
+  const card = loadSingleSubagentCard(dbPath, 'root-m14', 'child-m14', DSH_PROVIDER_ID, { dshHome });
+  assert.ok(card);
+  assert.equal(isSubagentCardsLoadFailure(card), false);
+  assert.equal(card.chat.length, 1);
+  assert.equal(card.chat[0].text, 'SQLite chat text');
+  assert.equal(card.lastOutput, 'SQLite chat text');
+  assert.equal(card.model, 'magpie/group/flash');
+});
+
+test('M15: handleEvent upsert reloads the DB card instead of broadcasting a payload shell', async (t) => {
+  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const scopeId = insertScope({
+    agentId: 'root-m15',
+    subagentId: 'child-m15',
+    descriptor: {
+      id: 'child-m15',
+      parentAgentId: 'root-m15',
+      provider: DSH_PROVIDER_ID,
+      title: 'DB Title',
+      description: 'DB description',
+      status: 'completed',
+      toolCallId: 'call-db',
+      createdAt: '2026-12-25T00:00:00.000Z',
+      updatedAt: '2026-12-25T00:00:01.000Z',
+    },
+  });
+  insertRow({
+    scopeId,
+    seqEnd: 1,
+    item: { type: 'assistant_message', id: 'm15-db', text: 'DB output' },
+  });
+
+  const expected = loadSingleSubagentCard(dbPath, 'root-m15', 'child-m15');
+  assert.ok(expected);
+  assert.equal(isSubagentCardsLoadFailure(expected), false);
+
+  const service = createSubagentCardsService({ dbPath, pollMs: 60_000, debounceMs: 25 });
+  t.after(() => service.dispose());
+  const events = [];
+  const detach = service.subscribe((event) => {
+    events.push(event);
+  });
+
+  await flushMicrotasks();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'snapshot');
+  assert.equal(events[0].items.length, 0);
+
+  service.handleEvent({
+    type: 'agent.provider_subagents.update',
+    payload: {
+      kind: 'upsert',
+      subagent: {
+        id: 'child-m15',
+        parentAgentId: 'root-m15',
+        provider: DSH_PROVIDER_ID,
+        title: 'Payload Title',
+        description: null,
+        status: 'running',
+        toolCallId: null,
+        createdAt: null,
+        updatedAt: '2026-12-25T00:01:00.000Z',
+      },
+    },
+  });
+
+  await waitFor(() => events.some((event) => event.type === 'upsert' && event.item.subagentId === 'child-m15'));
+  const upsertEvent = events.find((event) => event.type === 'upsert' && event.item.subagentId === 'child-m15');
+  assert.ok(upsertEvent);
+  assert.equal(upsertEvent.item.title, 'DB Title');
+  assert.notEqual(upsertEvent.item.title, 'Payload Title');
+  assert.equal(upsertEvent.item.toolCount, expected.toolCount);
+  assert.deepEqual(upsertEvent.item.entries, expected.entries);
+  assert.equal(upsertEvent.item.lastOutput, expected.lastOutput);
+  assert.equal(upsertEvent.item.model, expected.model);
+  assert.equal(upsertEvent.item.status, expected.status);
+
+  detach();
+  service.dispose();
+});
+
+test('reopens the database when the file is replaced at the same path', (t) => {
+  const { db, dbPath, insertScope } = createTempDb(t);
+  const { DatabaseSync } = require('node:sqlite');
+
+  insertScope({
+    agentId: 'root-replace',
+    subagentId: 'old-child',
+    descriptor: { provider: DSH_PROVIDER_ID, title: 'Old child', status: 'completed' },
+  });
+
+  const before = loadAllSubagentCards(dbPath);
+  assert.equal(isSubagentCardsLoadFailure(before), false);
+  assert.equal(before.length, 1);
+  assert.equal(before[0].subagentId, 'old-child');
+
+  db.close();
+  fs.rmSync(dbPath);
+  const rebuilt = new DatabaseSync(dbPath);
+  try {
+    rebuilt.exec(`
+      CREATE TABLE timeline_scopes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        subagent_id TEXT,
+        descriptor TEXT,
+        child_retired INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE timeline_rows (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id INTEGER NOT NULL,
+        seq_start INTEGER NOT NULL DEFAULT 0,
+        seq_end INTEGER NOT NULL,
+        item_type TEXT,
+        row TEXT,
+        retired_by INTEGER
+      );
+      CREATE TABLE timeline_text (
+        scope_id INTEGER NOT NULL,
+        seq_start INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        text_json TEXT NOT NULL,
+        PRIMARY KEY (scope_id, seq_start, seq)
+      );
+    `);
+    rebuilt.prepare(
+      'INSERT INTO timeline_scopes (agent_id, subagent_id, descriptor, child_retired) VALUES (?, ?, ?, 0)',
+    ).run('root-replace', 'new-child', JSON.stringify({
+      provider: DSH_PROVIDER_ID,
+      title: 'New child',
+      status: 'completed',
+    }));
+  } finally {
+    rebuilt.close();
+  }
+
+  const after = loadAllSubagentCards(dbPath);
+  assert.equal(isSubagentCardsLoadFailure(after), false);
+  assert.equal(after.length, 1);
+  assert.equal(after[0].subagentId, 'new-child');
+});
+
+test('skips scopes with malformed or empty descriptor JSON without failing the whole load', (t) => {
+  const { db, dbPath, insertScope } = createTempDb(t);
+  insertScope({
+    agentId: 'root-json',
+    subagentId: 'good-child',
+    descriptor: { provider: DSH_PROVIDER_ID, title: 'Good child', status: 'completed' },
+  });
+
+  db.prepare(
+    'INSERT INTO timeline_scopes (agent_id, subagent_id, descriptor, child_retired) VALUES (?, ?, ?, 0)',
+  ).run('root-x', 'bad-json', 'not-json{');
+
+  let cards;
+  assert.doesNotThrow(() => {
+    cards = loadAllSubagentCards(dbPath);
+  });
+  assert.equal(isSubagentCardsLoadFailure(cards), false);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].subagentId, 'good-child');
+
+  db.prepare(
+    'INSERT INTO timeline_scopes (agent_id, subagent_id, descriptor, child_retired) VALUES (?, ?, ?, 0)',
+  ).run('root-x', 'empty-json', '');
+
+  assert.doesNotThrow(() => {
+    cards = loadAllSubagentCards(dbPath);
+  });
+  assert.equal(isSubagentCardsLoadFailure(cards), false);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].subagentId, 'good-child');
+});
+
+test('counts tool calls outside the recent 200-row timeline window', (t) => {
+  const { dbPath, insertScope, insertRow } = createTempDb(t);
+  const scopeId = insertScope({
+    agentId: 'root-tools',
+    subagentId: 'busy-child',
+    descriptor: { provider: DSH_PROVIDER_ID, title: 'Busy child', status: 'completed' },
+  });
+
+  insertRow({
+    scopeId,
+    seqEnd: 1,
+    item: {
+      type: 'tool_call',
+      callId: 'early-tool',
+      name: 'bash',
+      status: 'completed',
+      detail: { type: 'shell', command: 'echo early' },
+    },
+  });
+  for (let i = 1; i <= 201; i += 1) {
+    insertRow({
+      scopeId,
+      seqEnd: 1 + i,
+      item: { type: 'assistant_message', id: `msg-${i}`, text: `message ${i}` },
+    });
+  }
+
+  const card = loadSingleSubagentCard(dbPath, 'root-tools', 'busy-child');
+  assert.ok(card);
+  assert.equal(isSubagentCardsLoadFailure(card), false);
+  assert.equal(card.toolCount, 1);
+});
+
+test('refreshAll(false) and refreshDelta(false) drop vanished cards without broadcasting remove', (t) => {
+  const { dbPath, insertScope, db } = createTempDb(t);
+  const service = createSubagentCardsService({ dbPath, pollMs: 60_000, debounceMs: 60_000 });
+  t.after(() => service.dispose());
+
+  const scopeId = insertScope({
+    agentId: 'root-quiet',
+    subagentId: 'child-quiet',
+    descriptor: { provider: DSH_PROVIDER_ID, title: 'Quiet child', status: 'completed' },
+  });
+  service.refreshAll(false);
+  assert.equal(service.getSnapshot().length, 1);
+
+  const events = [];
+  const detach = service.subscribe((event) => events.push(event));
+  t.after(detach);
+
+  // Scope retires in the DB; a silent refresh must still drop it from the snapshot...
+  db.prepare('UPDATE timeline_scopes SET child_retired = 1 WHERE id = ?').run(scopeId);
+  service.refreshAll(false);
+  assert.equal(service.getSnapshot().length, 0);
+  // ...but a remove event only goes out on the next microtask if broadcast was requested.
+  return new Promise((resolve) => setImmediate(() => {
+    assert.deepEqual(events.filter((e) => e.type === 'remove'), []);
+    assert.equal(events[0].type, 'snapshot');
+
+    // Re-create the scope, then make it disappear through the delta path with broadcast=false.
+    const revived = insertScope({
+      agentId: 'root-quiet',
+      subagentId: 'child-quiet',
+      descriptor: { provider: DSH_PROVIDER_ID, title: 'Quiet child', status: 'completed' },
+    });
+    service.refreshAll(false);
+    assert.equal(service.getSnapshot().length, 1);
+    db.prepare('DELETE FROM timeline_scopes WHERE id = ?').run(revived);
+    service.refreshDelta(false);
+    assert.equal(service.getSnapshot().length, 0);
+
+    setImmediate(() => {
+      assert.deepEqual(events.filter((e) => e.type === 'remove'), []);
+      // Control: the same removal with broadcast=true does announce itself.
+      const again = insertScope({
+        agentId: 'root-quiet',
+        subagentId: 'child-quiet',
+        descriptor: { provider: DSH_PROVIDER_ID, title: 'Quiet child', status: 'completed' },
+      });
+      service.refreshAll(false);
+      db.prepare('DELETE FROM timeline_scopes WHERE id = ?').run(again);
+      service.refreshAll(true);
+      setImmediate(() => {
+        const removes = events.filter((e) => e.type === 'remove');
+        assert.equal(removes.length, 1);
+        assert.equal(removes[0].parentAgentId, 'root-quiet');
+        assert.equal(removes[0].subagentId, 'child-quiet');
+        resolve();
+      });
+    });
+  }));
+});
+
+test('dispose releases the DB connection and clears the cache without affecting other paths', async (t) => {
+  const a = createTempDb(t);
+  const b = createTempDb(t);
+  a.insertScope({ agentId: 'root-a', subagentId: 'child-a', descriptor: { provider: DSH_PROVIDER_ID, title: 'A', status: 'completed' } });
+  b.insertScope({ agentId: 'root-b', subagentId: 'child-b', descriptor: { provider: DSH_PROVIDER_ID, title: 'B', status: 'completed' } });
+
+  const serviceA = createSubagentCardsService({ dbPath: a.dbPath, pollMs: 60_000 });
+  const serviceB = createSubagentCardsService({ dbPath: b.dbPath, pollMs: 60_000 });
+  serviceA.refreshAll(false);
+  serviceB.refreshAll(false);
+  assert.equal(serviceA.getSnapshot().length, 1);
+  assert.equal(serviceB.getSnapshot().length, 1);
+
+  serviceA.dispose();
+  assert.equal(serviceA.getSnapshot().length, 0, 'dispose drops the card cache');
+  // Double dispose stays a no-op (L8) and must not touch service B's connection.
+  serviceA.dispose();
+
+  const stillB = loadSingleSubagentCard(b.dbPath, 'root-b', 'child-b');
+  assert.ok(stillB && !isSubagentCardsLoadFailure(stillB));
+  assert.equal(serviceB.getSnapshot().length, 1);
+  t.after(() => serviceB.dispose());
 });

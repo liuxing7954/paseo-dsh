@@ -58,14 +58,12 @@ export const subagentInfoSchema = z.object({
   lastOutput: z.string().nullable(),
   /** Legacy timeline entries; kept for schema compatibility. */
   entries: z.array(subagentEntrySchema),
-  /** Full model id used by this sub-agent, including its routing/provider prefix, e.g. `magpie/group/flash` or `magpie-responses/ai/kimi-k3.2-flash`. */
+  /** Full model id used by this sub-agent, including its routing/provider prefix, e.g. `provider/model`. */
   model: z.string().default(""),
   /** Thinking effort, e.g. `high` / `max` / `medium` / `off`; empty when unset/default. */
   reasoningEffort: z.string().default(""),
   /** Clean multi-turn chat: user task prompts + assistant text replies, chronological. */
   chat: z.array(subagentChatTurnSchema).default([]),
-  /** Current in-progress assistant text while running (empty when none). */
-  liveReply: z.string().default(""),
 });
 export type SubagentInfo = z.infer<typeof subagentInfoSchema>;
 
@@ -84,6 +82,11 @@ export const subagentCardDataSchema = z.object({
 });
 export type SubagentCardData = z.infer<typeof subagentCardDataSchema>;
 
+/** Stable cache/event key for one parent+child pair; `\0` cannot appear in ids, so ids containing `:` never collide. */
+export function subagentCardKey(parentAgentId: string, subagentId: string): string {
+  return `${parentAgentId}\0${subagentId}`;
+}
+
 export const subagentCardsSnapshotRpc = defineRpc({
   name: "subagent-cards.snapshot",
   input: z.object({}),
@@ -96,5 +99,6 @@ export const subagentCardsSubscription = defineSubscription({
   event: z.discriminatedUnion("type", [
     z.object({ type: z.literal("snapshot"), items: z.array(subagentInfoSchema) }),
     z.object({ type: z.literal("upsert"), item: subagentInfoSchema }),
+    z.object({ type: z.literal("remove"), parentAgentId: z.string(), subagentId: z.string() }),
   ]),
 });

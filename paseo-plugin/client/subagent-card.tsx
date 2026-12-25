@@ -6,12 +6,10 @@ import {
   useAgent,
   useRpc,
   useSubscription,
-  useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -29,6 +27,12 @@ import {
   type SubagentInfo,
   type SubagentStatus,
 } from "../shared/subagents-api";
+import {
+  CardHeaderPressable,
+  OpenNativeButton,
+  OpenPanelButton,
+} from "./subagent-buttons";
+import { SubagentChatBubbles } from "./subagent-chat-bubbles";
 import { FailedRow, guard, report, withPluginBoundary } from "./guard";
 import { translateForLabel, useTranslation } from "./i18n";
 import {
@@ -38,12 +42,8 @@ import {
   resolveChatTurns,
   subagentStore,
 } from "./subagent-card-store";
-import {
-  SubagentChatBubbles,
-  contributeSubagentPanel,
-  openNativeSubagentPanel,
-  openPanelWithFallback,
-} from "./subagent-panel";
+import { contributeSubagentPanel } from "./subagent-panel";
+import { statusColor, statusLabelKey } from "./subagent-presentation";
 import {
   bootstrapTimelineStyle,
   getTimelineStyle,
@@ -51,42 +51,69 @@ import {
 } from "./timeline-style";
 
 type Theme = PluginTimelineItemProps<SubagentCardData>["theme"];
-type LockedRef = { subagentId: string; parentAgentId: string };
-
-function statusColor(status: SubagentStatus, theme: Theme): string {
-  switch (status) {
-    case "completed":
-      return theme.colors.statusSuccess;
-    case "failed":
-      return theme.colors.statusDanger;
-    case "canceled":
-      return theme.colors.statusWarning;
-    default:
-      return theme.colors.accent;
-  }
+export interface SubagentCardLock {
+  callId: string;
+  info: SubagentInfo;
 }
 
-function statusLabelKey(status: SubagentStatus) {
-  switch (status) {
-    case "completed":
-      return "timeline.subagentCard.statusCompleted" as const;
-    case "failed":
-      return "timeline.subagentCard.statusFailed" as const;
-    case "canceled":
-      return "timeline.subagentCard.statusCanceled" as const;
-    default:
-      return "timeline.subagentCard.statusRunning" as const;
-  }
+/** A lock only applies to the callId it was captured for (guards effect lag). */
+export function activeLockForCallId(
+  locked: SubagentCardLock | null,
+  callId: string,
+): SubagentCardLock | null {
+  return locked !== null && locked.callId === callId ? locked : null;
 }
 
-function useSubagentInfo(callId: string, locked: LockedRef | null): SubagentInfo | undefined {
+type SyncBridgeEvent =
+  | { type: "snapshot"; items: SubagentInfo[] }
+  | { type: "upsert"; item: SubagentInfo }
+  | { type: "remove"; parentAgentId: string; subagentId: string };
+
+function createSyncBridgeClaim() {
+  let owner: object | null = null;
+  const listeners = new Set<() => void>();
+  function emit(): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        report("subagent sync bridge claim", error);
+      }
+    }
+  }
+  return {
+    tryClaim(): boolean {
+      if (owner !== null) return false;
+      owner = {};
+      emit();
+      return true;
+    },
+    release(): void {
+      if (owner === null) return;
+      owner = null;
+      emit();
+    },
+    onChange(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const syncBridgeClaim = createSyncBridgeClaim();
+
+function useSubagentInfo(callId: string, locked: SubagentCardLock | null): SubagentInfo | undefined {
+  const activeLock = activeLockForCallId(locked, callId);
   const getSnapshot = useCallback((): SubagentInfo | undefined => {
-    if (locked !== null) {
-      return subagentStore.getBySubagentId(locked.subagentId, locked.parentAgentId)
+    if (activeLock !== null) {
+      const pinned = activeLock.info;
+      return subagentStore.getBySubagentId(pinned.subagentId, pinned.parentAgentId)
         ?? subagentStore.getByCallId(callId);
     }
     return subagentStore.getByCallId(callId);
-  }, [callId, locked]);
+  }, [callId, activeLock]);
 
   return useSyncExternalStore(subagentStore.subscribe, getSnapshot, getSnapshot);
 }
@@ -100,12 +127,14 @@ function SubagentSyncBridgeInner() {
   const fetchSnapshot = useRpc(subagentCardsSnapshotRpc);
   const receivedLiveRef = useRef(false);
 
-  const onEvent = useCallback((event: { type: "snapshot"; items: SubagentInfo[] } | { type: "upsert"; item: SubagentInfo }) => {
+  const onEvent = useCallback((event: SyncBridgeEvent) => {
     receivedLiveRef.current = true;
     if (event.type === "snapshot") {
       subagentStore.applySnapshot(event.items);
     } else if (event.type === "upsert") {
       subagentStore.applyUpsert(event.item);
+    } else if (event.type === "remove") {
+      subagentStore.applyRemove(event.parentAgentId, event.subagentId);
     }
   }, []);
 
@@ -138,186 +167,39 @@ const SubagentSyncBridge = withPluginBoundary(
   () => null,
 );
 
-interface OpenNativeButtonProps {
-  workspaceId: string;
-  info: SubagentInfo;
-  label: string;
-  theme: Theme;
-  variant: "link" | "primary";
+function BridgeGateInner() {
+  const [isOwner, setIsOwner] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let claimed = false;
+    const attemptClaim = () => {
+      if (!active || claimed) return;
+      if (syncBridgeClaim.tryClaim()) {
+        claimed = true;
+        setIsOwner(true);
+      }
+    };
+    const unsubscribe = syncBridgeClaim.onChange(() => {
+      if (!claimed) attemptClaim();
+    });
+    attemptClaim();
+    return () => {
+      active = false;
+      unsubscribe();
+      if (claimed) {
+        claimed = false;
+        syncBridgeClaim.release();
+      }
+    };
+  }, []);
+
+  return isOwner ? <SubagentSyncBridge /> : null;
 }
 
-interface OpenPanelButtonProps {
-  workspaceId: string;
-  parentAgentId: string;
-  subagentId?: string;
-  callId: string;
-  label: string;
-  theme: Theme;
-  onFallback: () => void;
-}
-
-function OpenPanelButtonInner({
-  workspaceId,
-  parentAgentId,
-  subagentId,
-  callId,
-  label,
-  theme,
-  onFallback,
-}: OpenPanelButtonProps) {
-  const layout = useWorkspaceLayout(workspaceId);
-
-  const handlePress = useCallback((event: { stopPropagation?: () => void } | undefined) => {
-    event?.stopPropagation?.();
-    const opened = openPanelWithFallback(layout, parentAgentId, { subagentId, callId });
-    if (!opened) onFallback();
-  }, [callId, layout, onFallback, parentAgentId, subagentId]);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      hitSlop={6}
-      onPress={handlePress}
-      style={({ pressed }: { pressed: boolean }) => [
-        cardStyles.linkButton,
-        pressed ? { opacity: 0.7 } : null,
-      ]}
-    >
-      <Text style={[cardStyles.openLinkText, { color: theme.colors.accent }]}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
-const OpenPanelButton = withPluginBoundary<OpenPanelButtonProps>(
-  "subagent-open-panel",
-  OpenPanelButtonInner,
-  (props) => (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={props.label}
-      hitSlop={6}
-      onPress={props.onFallback}
-      style={({ pressed }: { pressed: boolean }) => [
-        cardStyles.linkButton,
-        pressed ? { opacity: 0.7 } : null,
-      ]}
-    >
-      <Text style={[cardStyles.openLinkText, { color: props.theme.colors.accent }]}>
-        {props.label}
-      </Text>
-    </Pressable>
-  ),
-);
-
-interface CardHeaderPressableProps {
-  workspaceId: string;
-  parentAgentId: string;
-  subagentId?: string;
-  callId: string;
-  accessibilityLabel: string;
-  onFallback: () => void;
-  children: ReactNode;
-}
-
-function CardHeaderPressableInner({
-  workspaceId,
-  parentAgentId,
-  subagentId,
-  callId,
-  accessibilityLabel,
-  onFallback,
-  children,
-}: CardHeaderPressableProps) {
-  const layout = useWorkspaceLayout(workspaceId);
-
-  const handlePress = useCallback(() => {
-    const opened = openPanelWithFallback(layout, parentAgentId, { subagentId, callId });
-    if (!opened) onFallback();
-  }, [callId, layout, onFallback, parentAgentId, subagentId]);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      onPress={handlePress}
-      style={({ pressed }: { pressed: boolean }) => [
-        cardStyles.mainPressable,
-        pressed ? { opacity: 0.85 } : null,
-      ]}
-    >
-      {children}
-    </Pressable>
-  );
-}
-
-const CardHeaderPressable = withPluginBoundary<CardHeaderPressableProps>(
-  "subagent-card-header-pressable",
-  CardHeaderPressableInner,
-  (props) => (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={props.accessibilityLabel}
-      onPress={props.onFallback}
-      style={({ pressed }: { pressed: boolean }) => [
-        cardStyles.mainPressable,
-        pressed ? { opacity: 0.85 } : null,
-      ]}
-    >
-      {props.children}
-    </Pressable>
-  ),
-);
-
-function OpenNativeButtonInner({ workspaceId, info, label, theme, variant }: OpenNativeButtonProps) {
-  const layout = useWorkspaceLayout(workspaceId);
-
-  const handlePress = useCallback((event: { stopPropagation?: () => void } | undefined) => {
-    event?.stopPropagation?.();
-    openNativeSubagentPanel(layout, info);
-  }, [info, layout]);
-
-  if (variant === "primary") {
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={label}
-        onPress={handlePress}
-        style={({ pressed }: { pressed: boolean }) => [
-          cardStyles.primaryButton,
-          { backgroundColor: theme.colors.accent, opacity: pressed ? 0.85 : 1 },
-        ]}
-      >
-        <Text style={[cardStyles.primaryButtonText, { color: theme.colors.accentForeground }]}>
-          {label}
-        </Text>
-      </Pressable>
-    );
-  }
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      hitSlop={6}
-      onPress={handlePress}
-      style={({ pressed }: { pressed: boolean }) => [
-        cardStyles.linkButton,
-        pressed ? { opacity: 0.7 } : null,
-      ]}
-    >
-      <Text style={[cardStyles.openLinkText, { color: theme.colors.accent }]}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
-const OpenNativeButton = withPluginBoundary<OpenNativeButtonProps>(
-  "subagent-open-native",
-  OpenNativeButtonInner,
+const BridgeGate = withPluginBoundary(
+  "subagent-sync-bridge-gate",
+  BridgeGateInner,
   () => null,
 );
 
@@ -326,25 +208,23 @@ function SubagentCardRow({ item, theme, agentId }: PluginTimelineItemProps<Subag
   const cardData = item.data;
   const [expanded, setExpanded] = useState(false);
 
-  const lockedRef = useRef<LockedRef | null>(null);
-  const lastCallIdRef = useRef(cardData.callId);
-  if (lastCallIdRef.current !== cardData.callId) {
-    lastCallIdRef.current = cardData.callId;
-    lockedRef.current = null;
-  }
+  const [locked, setLocked] = useState<SubagentCardLock | null>(null);
+  const activeLock = activeLockForCallId(locked, cardData.callId);
+  const info = useSubagentInfo(cardData.callId, activeLock);
 
-  const info = useSubagentInfo(cardData.callId, lockedRef.current);
-  if (
-    lockedRef.current === null
-    && info !== undefined
-    && info.toolCallId !== null
-    && info.toolCallId === cardData.callId
-  ) {
-    lockedRef.current = {
-      subagentId: info.subagentId,
-      parentAgentId: info.parentAgentId,
-    };
-  }
+  useEffect(() => {
+    if (activeLock !== null) return;
+    if (
+      info !== undefined
+      && info.toolCallId !== null
+      && info.toolCallId === cardData.callId
+    ) {
+      setLocked({
+        callId: cardData.callId,
+        info,
+      });
+    }
+  }, [cardData.callId, info, activeLock]);
 
   const agentWorkspaceId = useAgent(agentId, (agent) => agent.workspaceId);
   const workspaceId = agentWorkspaceId !== null && agentWorkspaceId !== ""
@@ -474,7 +354,7 @@ function SubagentCardRow({ item, theme, agentId }: PluginTimelineItemProps<Subag
         },
       ]}
     >
-      {needsBridge ? <SubagentSyncBridge /> : null}
+      {needsBridge ? <BridgeGate /> : null}
       <View style={cardStyles.topRow}>
         {canOpenPanel ? (
           <CardHeaderPressable
@@ -722,10 +602,6 @@ const cardStyles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
   },
-  openLinkText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
   drawer: {
     borderTopWidth: 1,
     marginTop: 4,
@@ -740,15 +616,4 @@ const cardStyles = StyleSheet.create({
     justifyContent: "flex-end",
     paddingTop: 4,
   },
-  primaryButton: {
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: Platform.OS === "web" ? 6 : 8,
-  },
-  primaryButtonText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
 });
-
-export { isDshSubagentItem, subagentStore };

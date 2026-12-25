@@ -17,6 +17,7 @@ import { report } from "./guard";
  */
 let currentStyle: TimelineStyleValues = TIMELINE_STYLE_DEFAULTS;
 let styleLocked = false;
+let styleBootstrapped = false;
 let lastRevision: string | null = null;
 const styleListeners = new Set<() => void>();
 
@@ -52,6 +53,22 @@ function notifyTimelineStyle(): void {
   }
 }
 
+/**
+ * True once the first persisted style read has settled (success, empty,
+ * rejection, or no RPC transport). Consumers that must not flash a default-on
+ * UI before the stored value is known gate on this.
+ */
+export function isTimelineStyleBootstrapped(): boolean {
+  return styleBootstrapped;
+}
+
+/** Mark bootstrap complete and notify listeners exactly once. */
+function markBootstrapped(): void {
+  if (styleBootstrapped) return;
+  styleBootstrapped = true;
+  notifyTimelineStyle();
+}
+
 export function getTimelineStyle(): TimelineStyleValues {
   return currentStyle;
 }
@@ -67,9 +84,10 @@ export function subscribeTimelineStyle(listener: () => void): () => void {
 export function applyTimelineStyle(values: TimelineStyleValues, revision?: string): void {
   styleLocked = true;
   if (revision !== undefined) lastRevision = revision;
-  if (sameTimelineStyle(currentStyle, values)) return;
-  currentStyle = values;
-  notifyTimelineStyle();
+  const changed = !sameTimelineStyle(currentStyle, values);
+  if (changed) currentStyle = values;
+  if (changed && styleBootstrapped) notifyTimelineStyle();
+  markBootstrapped();
 }
 
 /**
@@ -79,30 +97,53 @@ export function applyTimelineStyle(values: TimelineStyleValues, revision?: strin
  */
 export function applyStoredTimelineStyle(values: TimelineStyleValues, revision?: string): void {
   if (revision !== undefined) {
-    if (revision === lastRevision) return;
+    if (revision === lastRevision) {
+      markBootstrapped();
+      return;
+    }
     lastRevision = revision;
   } else if (styleLocked) {
+    markBootstrapped();
     return;
   }
-  if (sameTimelineStyle(currentStyle, values)) return;
-  currentStyle = values;
-  notifyTimelineStyle();
+  if (!sameTimelineStyle(currentStyle, values)) {
+    currentStyle = values;
+    notifyTimelineStyle();
+  }
+  markBootstrapped();
 }
+
+let bootstrapInFlight: Promise<void> | null = null;
 
 /**
  * Read the persisted timeline style once when the plugin loads so the master
  * switch and provider scope are known before any timeline row mounts.
+ * Concurrent callers share the in-flight read so startup issues a single RPC.
  */
-export function bootstrapTimelineStyle(client: PluginClientContext): void {
-  if (typeof client.rpc !== "function") return;
-  void Promise.resolve()
+export function bootstrapTimelineStyle(client: PluginClientContext): Promise<void> {
+  if (bootstrapInFlight !== null) return bootstrapInFlight;
+  if (typeof client.rpc !== "function") {
+    markBootstrapped();
+    return Promise.resolve();
+  }
+  const pending: Promise<void> = Promise.resolve()
     .then(() => client.rpc(settingsRpc(timelineStyleSettings.id).read, {}))
     .then((state) => {
-      if (state.status !== "ready") return;
+      if (state.status !== "ready") {
+        markBootstrapped();
+        return;
+      }
       const parsed = timelineStyleSettings.schema.safeParse(state.values);
       if (parsed.success) applyStoredTimelineStyle(parsed.data, state.revision);
+      markBootstrapped();
     })
     .catch((error) => {
       report("timeline style settings", error);
+      markBootstrapped();
+    })
+    .then(() => {
+      if (bootstrapInFlight === pending) bootstrapInFlight = null;
     });
+  bootstrapInFlight = pending;
+  return pending;
 }

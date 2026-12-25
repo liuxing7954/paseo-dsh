@@ -51,29 +51,60 @@ export function guardAsync(label: string, run: () => Promise<unknown>): void {
  * getDerivedStateFromError behaviour intact without using `class` syntax.
  */
 interface ErrorBoundaryProps {
-  fallback: ReactNode;
+  fallback?: ReactNode;
   children?: ReactNode;
+  resetKey?: string | number;
+}
+interface ErrorBoundaryState {
+  failed: boolean;
+  resetKey?: string | number;
 }
 interface ErrorBoundaryInstance {
   props: ErrorBoundaryProps;
-  state: { failed: boolean };
-  setState(next: Partial<{ failed: boolean }>): void;
+  state: ErrorBoundaryState;
+  setState(next: Partial<ErrorBoundaryState>): void;
   render(): ReactNode;
 }
 
-const ComponentConstructor = Component as unknown as {
-  new (props: ErrorBoundaryProps): ErrorBoundaryInstance;
-  call(this: ErrorBoundaryInstance, props: ErrorBoundaryProps): void;
+type ComponentLike = {
+  call(thisArg: unknown, props: ErrorBoundaryProps): void;
+  prototype?: object;
 };
 
 export function createErrorBoundary(
   reportLabel: string,
-): ComponentType<{ fallback: ReactNode; children: ReactNode }> {
-  function ErrorBoundary(this: ErrorBoundaryInstance, props: ErrorBoundaryProps): void {
-    (ComponentConstructor as unknown as (this: ErrorBoundaryInstance, props: ErrorBoundaryProps) => void).call(this, props);
-    this.state = { failed: false };
+  ComponentImpl?: unknown,
+): ComponentType<{ fallback: ReactNode; children?: ReactNode; resetKey?: string | number }> {
+  const Impl: ComponentLike = (ComponentImpl === undefined ? Component : ComponentImpl) as ComponentLike;
+  let usable = false;
+  try {
+    Impl.call(Object.create(Impl.prototype ?? {}), {});
+    usable = true;
+  } catch {
+    usable = false;
   }
-  const proto = Object.create(Component.prototype) as ErrorBoundaryInstance & { constructor: unknown };
+  if (!usable) {
+    // A native ES2015 constructor cannot be invoked with .call; degrade to a pure
+    // passthrough component rather than letting boundary creation throw.
+    function DegradedBoundary(props: ErrorBoundaryProps): ReactNode {
+      return props.children;
+    }
+    (DegradedBoundary as unknown as { __dshDegraded: boolean }).__dshDegraded = true;
+    return DegradedBoundary as unknown as ComponentType<{
+      fallback: ReactNode;
+      children?: ReactNode;
+      resetKey?: string | number;
+    }>;
+  }
+  function ErrorBoundary(this: ErrorBoundaryInstance, props: ErrorBoundaryProps): void {
+    try {
+      Impl.call(this, props);
+    } catch {
+      this.props = props;
+    }
+    this.state = { failed: false, resetKey: props.resetKey };
+  }
+  const proto = Object.create((Impl.prototype ?? {}) as object) as ErrorBoundaryInstance & { constructor: unknown };
   proto.constructor = ErrorBoundary;
   proto.render = function (this: ErrorBoundaryInstance): ReactNode {
     return this.state.failed ? this.props.fallback : this.props.children;
@@ -82,10 +113,28 @@ export function createErrorBoundary(
     report(reportLabel, error);
   };
   (ErrorBoundary as unknown as { prototype: unknown }).prototype = proto;
-  (ErrorBoundary as unknown as { getDerivedStateFromError(): { failed: boolean } }).getDerivedStateFromError = () => ({
-    failed: true,
-  });
-  return ErrorBoundary as unknown as ComponentType<{ fallback: ReactNode; children: ReactNode }>;
+  const Statics = ErrorBoundary as unknown as {
+    getDerivedStateFromError(): Partial<ErrorBoundaryState>;
+    getDerivedStateFromProps(
+      props: ErrorBoundaryProps,
+      state: ErrorBoundaryState,
+    ): Partial<ErrorBoundaryState> | null;
+  };
+  Statics.getDerivedStateFromError = () => ({ failed: true });
+  Statics.getDerivedStateFromProps = (
+    props: ErrorBoundaryProps,
+    state: ErrorBoundaryState,
+  ): Partial<ErrorBoundaryState> | null => {
+    if (props.resetKey !== undefined && props.resetKey !== state.resetKey) {
+      return { failed: false, resetKey: props.resetKey };
+    }
+    return null;
+  };
+  return ErrorBoundary as unknown as ComponentType<{
+    fallback: ReactNode;
+    children?: ReactNode;
+    resetKey?: string | number;
+  }>;
 }
 
 const PluginBoundary = createErrorBoundary("render");
@@ -94,10 +143,12 @@ export function withPluginBoundary<P extends object>(
   name: string,
   Inner: ComponentType<P>,
   fallback: (props: P) => ReactNode,
+  options?: { resetKey?: (props: P) => string | number | undefined },
 ): ComponentType<P> {
   function Guarded(props: P) {
+    const resetKey = options && options.resetKey ? options.resetKey(props) : undefined;
     return (
-      <PluginBoundary fallback={fallback(props)}>
+      <PluginBoundary fallback={fallback(props)} resetKey={resetKey}>
         <Inner {...props} />
       </PluginBoundary>
     );
@@ -145,9 +196,9 @@ export function guardCleanup(label: string, run: () => Cleanup): Cleanup {
 }
 
 /** Stack/module markers that identify a failure as coming from this plugin. */
-const PLUGIN_MARKERS = /(dsh-paseo|paseo-dsh|dsh-plugins|guard\.tsx|i18n\.ts|icons\.tsx|timeline\.tsx|timeline-style\.ts)/i;
+const PLUGIN_MARKERS = /(dsh-paseo|paseo-dsh|dsh-plugins)/i;
 
-function isPluginError(error: unknown): boolean {
+export function isPluginFatalError(error: unknown): boolean {
   try {
     const text = error instanceof Error
       ? `${error.message}\n${error.stack ?? ""}`
@@ -183,7 +234,7 @@ export function installFatalGuard(): void {
   (globalThis as Record<string, unknown>)[marker] = true;
   const previous = errorUtils.getGlobalHandler();
   errorUtils.setGlobalHandler((error, isFatal) => {
-    if (isFatal === true && isPluginError(error)) {
+    if (isFatal === true && isPluginFatalError(error)) {
       report("fatal error swallowed", error);
       return;
     }

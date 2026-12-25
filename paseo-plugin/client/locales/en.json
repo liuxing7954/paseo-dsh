@@ -160,7 +160,7 @@
     },
     "chatBubbles": {
       "label": "Main-chat assistant bubbles (experimental)",
-      "hint": "Experimental: render assistant replies in the main chat as left-aligned bubbles matching the sub-agent panel, with a copy action. User prompts also become right-aligned Task bubbles. Independent of the timeline optimization master switch above (does not touch tool or thinking rows), so it works alongside Vividly. Turn off to restore native rows immediately (including native user rewind).",
+      "hint": "Experimental feature, off by default. Assistant messages containing ```ui or ```app Generative UI blocks are not claimed as bubbles; they are left to the genui plugin (or Paseo's native rendering when genui is absent). Assistant replies and user prompts become left- and right-aligned bubbles; user messages also use Markdown (code blocks no longer degrade to plain text). Turn off to restore Paseo native rows immediately (including native user rewind).",
       "on": "On",
       "off": "Off"
     },

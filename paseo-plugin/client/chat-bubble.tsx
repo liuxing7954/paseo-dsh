@@ -12,6 +12,7 @@ import { translateForLabel, useTranslation } from "./i18n";
 import {
   bootstrapTimelineStyle,
   getTimelineStyle,
+  isTimelineStyleBootstrapped,
   subscribeTimelineStyle,
 } from "./timeline-style";
 import { hasUiFence, segmentBubbleMessage } from "./chat-bubble-segments";
@@ -34,13 +35,50 @@ export const chatBubbleSchema = z.object({
   role: z.enum(["user", "assistant"]).default("assistant"),
   text: z.string(),
   messageId: z.string().optional(),
-  /** Attached file/image names, so user attachments are not silently lost. */
-  attachments: z.array(z.string()).optional(),
-  phase: z.string().optional(),
+  clientMessageId: z.string().optional(),
 });
 export type ChatBubbleData = z.infer<typeof chatBubbleSchema>;
 
-let hostPlayAudio: ((dataUrl: string) => Promise<void>) | null = null;
+/**
+ * Parse an audio `data:` URL into the base64 payload and MIME type the host
+ * `playAudio` expects. Returns null when there is no comma separator.
+ */
+export function parseAudioDataUrl(dataUrl: string): { base64: string; mimeType: string } | null {
+  if (typeof dataUrl !== "string") return null;
+  const comma = dataUrl.indexOf(",");
+  if (comma === -1) return null;
+  const header = dataUrl.slice(0, comma);
+  const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
+  const mimeType = mimeMatch?.[1] ?? "audio/wav";
+  const base64 = dataUrl.slice(comma + 1);
+  return { base64, mimeType };
+}
+
+/**
+ * Reference-counted host audio player binding: multiple contributions can
+ * acquire their own player, releasing one token never clears another, and the
+ * most recently acquired live player wins.
+ */
+export function createPlayAudioBinder() {
+  let nextToken = 0;
+  const entries: Array<{ token: number; fn: (dataUrl: string) => Promise<void> }> = [];
+  return {
+    acquire(fn: (dataUrl: string) => Promise<void>): () => void {
+      const token = nextToken++;
+      entries.push({ token, fn });
+      return () => {
+        const index = entries.findIndex((entry) => entry.token === token);
+        if (index !== -1) entries.splice(index, 1);
+      };
+    },
+    get(): ((dataUrl: string) => Promise<void>) | null {
+      if (entries.length === 0) return null;
+      return entries[entries.length - 1]?.fn ?? null;
+    },
+  };
+}
+
+const playAudioBinder = createPlayAudioBinder();
 
 function ChatBubbleRowInner({
   item,
@@ -59,14 +97,14 @@ function ChatBubbleRowInner({
   const toast = useToast();
   const data = item.data;
   const isUser = data.role === "user";
-  const canUseMarkdown = typeof Markdown === "function" && !isUser;
+  const canUseMarkdown = typeof Markdown === "function";
   const compact = layout.compact;
   const hasUi = !isUser && hasUiFence(data.text);
   const segments = useMemo(
     () => (hasUi ? segmentBubbleMessage(data.text) : null),
     [hasUi, data.text],
   );
-  const hasBlocks = segments !== null && segments.some((segment) => segment.kind === "block");
+  const hasUiBlockSegment = segments !== null && segments.some((segment) => segment.kind === "block");
 
   const handleCopy = useCallback(() => {
     void (async () => {
@@ -81,7 +119,7 @@ function ChatBubbleRowInner({
 
   return (
     <View
-      ref={captureHostBridge}
+      ref={hasUiBlockSegment ? captureHostBridge : undefined}
       style={[styles.wrap, { marginTop: spacing.rowMarginY, marginBottom: spacing.toolRowPaddingY }]}
     >
       <View
@@ -89,10 +127,10 @@ function ChatBubbleRowInner({
           styles.column,
           isUser ? styles.userColumn : styles.assistantColumn,
           {
-            maxWidth: hasBlocks
+            maxWidth: hasUiBlockSegment
               ? "100%"
               : compact ? (isUser ? "88%" : "94%") : (isUser ? "78%" : "85%"),
-            ...(hasBlocks ? { width: "100%" } : {}),
+            ...(hasUiBlockSegment ? { width: "100%" } : {}),
           },
         ]}
       >
@@ -116,7 +154,7 @@ function ChatBubbleRowInner({
         <View
           style={[
             styles.bubble,
-            hasBlocks ? { width: "100%", alignSelf: "stretch" } : {},
+            hasUiBlockSegment ? { width: "100%", alignSelf: "stretch" } : {},
             {
               backgroundColor: isUser ? theme.colors.surface2 : theme.colors.surface1,
               borderColor: theme.colors.border,
@@ -144,7 +182,7 @@ function ChatBubbleRowInner({
                       theme={theme}
                       layout={layout}
                       timestamp={timestamp}
-                      playAudio={hostPlayAudio}
+                      playAudio={playAudioBinder.get()}
                     />
                   </View>
                 ),
@@ -160,18 +198,6 @@ function ChatBubbleRowInner({
               {data.text}
             </Text>
           )}
-          {data.attachments && data.attachments.length > 0 ? (
-            <View style={styles.attachments}>
-              {data.attachments.map((name, index) => (
-                <View key={`${name}:${index}`} style={styles.attachmentChip}>
-                  <Icon name="Paperclip" size={11} color={theme.colors.foregroundMuted} />
-                  <Text numberOfLines={1} style={[styles.attachmentText, { color: theme.colors.foregroundMuted }]}>
-                    {name}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
         </View>
       </View>
     </View>
@@ -187,25 +213,37 @@ const ChatBubbleRow = withPluginBoundary<PluginTimelineItemProps<ChatBubbleData>
       message={translateForLabel("timeline.row.renderFailed")}
     />
   ),
+  {
+    // Streaming snapshots change the text (and thus this key), so a transient
+    // render error during a stream retries on the next snapshot instead of
+    // locking the row into the fallback for the rest of the message's life.
+    resetKey: (props) => {
+      const data = props.item.data;
+      const id = data.messageId ?? data.clientMessageId ?? "";
+      const text = data.text;
+      // Lightweight djb2-style fingerprint so same-length text edits still
+      // retry a previously failed row without a full string allocation.
+      let hash = 5381;
+      for (let i = 0; i < text.length; i++) {
+        hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
+      }
+      return `${data.role}:${id}:${text.length}:${hash}`;
+    },
+  },
 );
 
 function buildBubbleItem(
   item: { type: string; text: string },
   role: "user" | "assistant",
-  phase: "streaming" | "complete",
 ) {
   const messageId = "messageId" in item && typeof (item as { messageId?: unknown }).messageId === "string"
     ? (item as { messageId: string }).messageId
     : undefined;
-  const attachments: string[] = [];
-  if (role === "user" && "images" in item && Array.isArray((item as { images?: unknown }).images)) {
-    for (const img of (item as { images: unknown[] }).images) {
-      if (img && typeof (img as { fileName?: unknown }).fileName === "string") {
-        const name = (img as { fileName: string }).fileName.trim();
-        if (name !== "") attachments.push(name);
-      }
-    }
-  }
+  const clientMessageId = "clientMessageId" in item
+    && typeof (item as { clientMessageId?: unknown }).clientMessageId === "string"
+    && (item as { clientMessageId: string }).clientMessageId !== ""
+    ? (item as { clientMessageId: string }).clientMessageId
+    : undefined;
   return {
     items: [{
       type: "plugin" as const,
@@ -215,8 +253,7 @@ function buildBubbleItem(
         role,
         text: item.text,
         ...(messageId ? { messageId } : {}),
-        ...(attachments.length > 0 ? { attachments } : {}),
-        phase,
+        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
       },
     }],
   };
@@ -227,24 +264,26 @@ function registerChatBubbleTransformers(client: PluginClientContext): () => void
     client.addTimelineTransformer({
       id: "dsh-chat-bubble-assistant",
       query: { itemType: "assistant_message" },
-      transform({ item, phase }) {
+      transform({ item }) {
         return guard("timeline transformer dsh-chat-bubble-assistant", () => {
           if (getTimelineStyle().chatBubbles === false) return undefined;
           if ((item as { type: string }).type !== "assistant_message") return undefined;
           if (typeof item.text !== "string" || item.text.trim() === "") return undefined;
-          return buildBubbleItem(item, "assistant", phase);
+          // Messages containing a ui/app fence belong to genui's own transformer.
+          if (hasUiFence(item.text)) return undefined;
+          return buildBubbleItem(item, "assistant");
         }, undefined);
       },
     }),
     client.addTimelineTransformer({
       id: "dsh-chat-bubble-user",
       query: { itemType: "user_message" },
-      transform({ item, phase }) {
+      transform({ item }) {
         return guard("timeline transformer dsh-chat-bubble-user", () => {
           if (getTimelineStyle().chatBubbles === false) return undefined;
           if ((item as { type: string }).type !== "user_message") return undefined;
           if (typeof item.text !== "string" || item.text.trim() === "") return undefined;
-          return buildBubbleItem(item, "user", phase);
+          return buildBubbleItem(item, "user");
         }, undefined);
       },
     }),
@@ -255,16 +294,12 @@ function registerChatBubbleTransformers(client: PluginClientContext): () => void
 }
 
 export function contributeChatBubbles(client: PluginClientContext): () => void {
-  hostPlayAudio = typeof client.playAudio === "function"
-    ? async (dataUrl: string) => {
-        const comma = dataUrl.indexOf(",");
-        if (comma === -1) return;
-        const header = dataUrl.slice(0, comma);
-        const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
-        const mimeType = mimeMatch?.[1] ?? "audio/wav";
-        const base64 = dataUrl.slice(comma + 1);
-        await client.playAudio({ base64, mimeType });
-      }
+  const releasePlayAudio = typeof client.playAudio === "function"
+    ? playAudioBinder.acquire(async (dataUrl: string) => {
+        const parsed = parseAudioDataUrl(dataUrl);
+        if (parsed === null) return;
+        await client.playAudio({ base64: parsed.base64, mimeType: parsed.mimeType });
+      })
     : null;
 
   const rendererCleanup = client.addTimelineRenderer({
@@ -277,7 +312,7 @@ export function contributeChatBubbles(client: PluginClientContext): () => void {
   let transformerCleanup: (() => void) | null = null;
   const syncTransformer = () => {
     const style = getTimelineStyle();
-    const active = style.chatBubbles !== false;
+    const active = isTimelineStyleBootstrapped() && style.chatBubbles !== false;
     if (active && transformerCleanup === null) {
       transformerCleanup = registerChatBubbleTransformers(client);
     } else if (!active && transformerCleanup !== null) {
@@ -298,7 +333,7 @@ export function contributeChatBubbles(client: PluginClientContext): () => void {
       transformerCleanup = null;
     }
     rendererCleanup();
-    hostPlayAudio = null;
+    if (releasePlayAudio !== null) releasePlayAudio();
   };
 }
 
@@ -357,19 +392,5 @@ const styles = StyleSheet.create({
     width: "100%",
     alignSelf: "stretch",
     minWidth: 0,
-  },
-  attachments: {
-    marginTop: 6,
-    gap: 4,
-  },
-  attachmentChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    maxWidth: 260,
-  },
-  attachmentText: {
-    fontSize: 11,
-    flexShrink: 1,
   },
 });
