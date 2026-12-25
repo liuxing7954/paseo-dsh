@@ -244,25 +244,30 @@ export interface FiberBridgeFindings {
 }
 
 /**
- * Walk upward from `startFiber` collecting the `PluginInstallationProvider`
- * component (any ancestor function component rendered with an installation-like
- * `plugin` prop) and the registry `getSnapshot`. Stops early once both are found.
+ * Walk upward from `startFiber` collecting the outermost `PluginInstallationProvider`
+ * component and the registry `getSnapshot`. The host nests three function components
+ * (`o` -> `l` -> `PluginInstallationProvider`) with the same `plugin` prop separated
+ * by Context providers, so keep overwriting `provider` for every ancestor that shares
+ * the first seen `anchorPlugin` across the full depth-bounded walk.
  */
 export function walkFiberForBridge(startFiber: FiberLike | null): FiberBridgeFindings {
   let provider: InstallationProvider | null = null;
+  let anchorPlugin: unknown = null;
   let getSnapshot: SnapshotGetter | null = null;
   let subscribe: BridgeSubscribe | null = null;
   let node = startFiber;
   let depth = 0;
-  while (
-    node != null
-    && depth < MAX_FIBER_DEPTH
-    && (provider == null || getSnapshot == null || subscribe == null)
-  ) {
-    if (provider == null && typeof node.type === "function") {
+  while (node != null && depth < MAX_FIBER_DEPTH) {
+    if (typeof node.type === "function") {
       const props = node.memoizedProps as { plugin?: unknown } | null | undefined;
-      if (props != null && isPluginInstallationLike(props.plugin)) {
-        provider = node.type as InstallationProvider;
+      const plugin = props?.plugin;
+      if (isPluginInstallationLike(plugin)) {
+        if (anchorPlugin == null) {
+          anchorPlugin = plugin;
+          provider = node.type as InstallationProvider;
+        } else if (plugin === anchorPlugin) {
+          provider = node.type as InstallationProvider;
+        }
       }
     }
     if (getSnapshot == null || subscribe == null) {

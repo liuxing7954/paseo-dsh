@@ -146,6 +146,67 @@ test('walkFiberForBridge finds the provider (memoizedProps.plugin) and getSnapsh
   assert.deepEqual(walkFiberForBridge(null), { provider: null, getSnapshot: null, subscribe: null });
 });
 
+test('walkFiberForBridge picks outermost PluginInstallationProvider across nested o -> l -> outer chain, ignoring other plugins', () => {
+  resetBridgeCache();
+  const OTHER_INSTALL = makeInstallation('other-plugin', 'srv1');
+  function o() {}
+  function l() {}
+  function PluginInstallationProvider() {}
+  function OtherPluginInstallationProvider() {}
+  function LayoutCtx() {}
+  function ComposersCtx() {}
+  function RpcCtx() {}
+  function TranslationCtx() {}
+  function PaseoApiCtx() {}
+  function QueryClientCtx() {}
+  function RegistryHost() {}
+
+  const getSnapshot = () => [DSH_INSTALL];
+  // Build from top (outermost) down to the leaf so `.return` points outward.
+  let current = {
+    type: OtherPluginInstallationProvider,
+    memoizedProps: { plugin: OTHER_INSTALL },
+    return: null,
+  };
+  const chain = [
+    [RegistryHost, undefined, { updateQueue: { stores: [{ value: [DSH_INSTALL], getSnapshot, subscribe: subscribeFn }] } }],
+    [PluginInstallationProvider, DSH_INSTALL],
+    [QueryClientCtx, undefined],
+    [PaseoApiCtx, undefined],
+    [TranslationCtx, undefined],
+    [RpcCtx, undefined],
+    [l, DSH_INSTALL],
+    [ComposersCtx, undefined],
+    [LayoutCtx, undefined],
+    [o, DSH_INSTALL],
+    ['View', undefined],
+  ];
+  for (const [type, plugin, extra] of chain) {
+    current = {
+      type,
+      ...(plugin !== undefined ? { memoizedProps: { plugin } } : {}),
+      ...(extra ?? {}),
+      return: current,
+    };
+  }
+  const leafFiber = current;
+
+  const found = walkFiberForBridge(leafFiber);
+  assert.equal(found.provider, PluginInstallationProvider, 'walk selects outermost provider with same anchorPlugin');
+  assert.notEqual(found.provider, o, 'must not stop at innermost o');
+  assert.notEqual(found.provider, l, 'must not stop at middle l');
+  assert.equal(found.getSnapshot, getSnapshot);
+  assert.equal(found.subscribe, subscribeFn);
+
+  const node = {};
+  Object.defineProperty(node, '__reactFiber$nested', { value: leafFiber, enumerable: false, configurable: true });
+  captureHostBridge(node);
+  assert.equal(readBridgeCache().provider, PluginInstallationProvider, 'captureHostBridge caches outermost provider');
+  assert.equal(readBridgeCache().getSnapshot, getSnapshot);
+  assert.equal(readBridgeCache().subscribe, subscribeFn);
+  resetBridgeCache();
+});
+
 test('walkFiberForBridge is depth-bounded (no infinite loop on a runaway chain)', () => {
   function ProviderComp() {}
   let top = { type: ProviderComp, memoizedProps: { plugin: DSH_INSTALL }, return: null };
