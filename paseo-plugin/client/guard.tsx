@@ -41,24 +41,54 @@ export function guardAsync(label: string, run: () => Promise<unknown>): void {
  * disappears because one tool row could not render. Everything this plugin
  * hands to the host is wrapped here instead.
  */
-class PluginBoundary extends Component<
-  { fallback: ReactNode; children: ReactNode },
-  { failed: boolean }
-> {
-  state = { failed: false };
-
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true };
-  }
-
-  componentDidCatch(error: Error): void {
-    report("render", error);
-  }
-
-  render(): ReactNode {
-    return this.state.failed ? this.props.fallback : this.props.children;
-  }
+/**
+ * ES5 prototype-based error boundary (no ES6 `class` keyword).
+ *
+ * Paseo's native clients (Hermes) evaluate plugin `clientBundle` through
+ * `Function(...)`, where ES6 `class` syntax fails to parse and silently disables
+ * the whole plugin on phones. Extending Component.prototype via
+ * Object.create keeps React's `isReactComponent`, setState, and static
+ * getDerivedStateFromError behaviour intact without using `class` syntax.
+ */
+interface ErrorBoundaryProps {
+  fallback: ReactNode;
+  children?: ReactNode;
 }
+interface ErrorBoundaryInstance {
+  props: ErrorBoundaryProps;
+  state: { failed: boolean };
+  setState(next: Partial<{ failed: boolean }>): void;
+  render(): ReactNode;
+}
+
+const ComponentConstructor = Component as unknown as {
+  new (props: ErrorBoundaryProps): ErrorBoundaryInstance;
+  call(this: ErrorBoundaryInstance, props: ErrorBoundaryProps): void;
+};
+
+export function createErrorBoundary(
+  reportLabel: string,
+): ComponentType<{ fallback: ReactNode; children: ReactNode }> {
+  function ErrorBoundary(this: ErrorBoundaryInstance, props: ErrorBoundaryProps): void {
+    (ComponentConstructor as unknown as (this: ErrorBoundaryInstance, props: ErrorBoundaryProps) => void).call(this, props);
+    this.state = { failed: false };
+  }
+  const proto = Object.create(Component.prototype) as ErrorBoundaryInstance & { constructor: unknown };
+  proto.constructor = ErrorBoundary;
+  proto.render = function (this: ErrorBoundaryInstance): ReactNode {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  };
+  (proto as unknown as { componentDidCatch(error: Error): void }).componentDidCatch = (error: Error) => {
+    report(reportLabel, error);
+  };
+  (ErrorBoundary as unknown as { prototype: unknown }).prototype = proto;
+  (ErrorBoundary as unknown as { getDerivedStateFromError(): { failed: boolean } }).getDerivedStateFromError = () => ({
+    failed: true,
+  });
+  return ErrorBoundary as unknown as ComponentType<{ fallback: ReactNode; children: ReactNode }>;
+}
+
+const PluginBoundary = createErrorBoundary("render");
 
 export function withPluginBoundary<P extends object>(
   name: string,

@@ -296,17 +296,17 @@ function disposeHandle(handle: SubscriptionHandle | null): void {
   }
 }
 
-class SubagentStore {
-  private byKey = new Map<string, SubagentInfo>();
-  private listeners = new Set<() => void>();
-  private version = 0;
-  private boundClient: Partial<SubagentSyncClient> | null = null;
-  private subscriptionHandle: SubscriptionHandle | null = null;
-  private syncActive = false;
-  private syncGeneration = 0;
+export function createSubagentStore() {
+  let byKey = new Map<string, SubagentInfo>();
+  let listeners = new Set<() => void>();
+  let version = 0;
+  let boundClient: Partial<SubagentSyncClient> | null = null;
+  let subscriptionHandle: SubscriptionHandle | null = null;
+  let syncActive = false;
+  let syncGeneration = 0;
 
-  private notify(): void {
-    for (const listener of this.listeners) {
+  function notify(): void {
+    for (const listener of listeners) {
       try {
         listener();
       } catch (error) {
@@ -315,21 +315,20 @@ class SubagentStore {
     }
   }
 
-  getVersion = (): number => this.version;
+  const getVersion = (): number => version;
+  const size = (): number => byKey.size;
 
-  size = (): number => this.byKey.size;
-
-  hasClientSubscription = (): boolean => {
-    return this.boundClient !== null && typeof this.boundClient.subscribe === "function";
+  const hasClientSubscription = (): boolean => {
+    return boundClient !== null && typeof boundClient.subscribe === "function";
   };
 
-  applySnapshot = (items: readonly SubagentInfo[]): void => {
+  const applySnapshot = (items: readonly SubagentInfo[]): void => {
     const nextMap = new Map<string, SubagentInfo>();
-    let changed = items.length !== this.byKey.size;
+    let changed = items.length !== byKey.size;
 
     for (const item of items) {
       const key = entryKey(item);
-      const prev = this.byKey.get(key);
+      const prev = byKey.get(key);
       if (prev !== undefined && sameSubagentInfo(prev, item)) {
         nextMap.set(key, prev);
       } else {
@@ -338,24 +337,24 @@ class SubagentStore {
       }
     }
 
-    if (!changed && nextMap.size === this.byKey.size) return;
-    this.byKey = nextMap;
-    this.version += 1;
-    this.notify();
+    if (!changed && nextMap.size === byKey.size) return;
+    byKey = nextMap;
+    version += 1;
+    notify();
   };
 
-  applyUpsert = (item: SubagentInfo): void => {
+  const applyUpsert = (item: SubagentInfo): void => {
     const key = entryKey(item);
-    const prev = this.byKey.get(key);
+    const prev = byKey.get(key);
     if (prev !== undefined && sameSubagentInfo(prev, item)) return;
-    this.byKey.set(key, item);
-    this.version += 1;
-    this.notify();
+    byKey.set(key, item);
+    version += 1;
+    notify();
   };
 
-  getByCallId = (callId: string): SubagentInfo | undefined => {
+  const getByCallId = (callId: string): SubagentInfo | undefined => {
     if (callId === "") return undefined;
-    for (const info of this.byKey.values()) {
+    for (const info of byKey.values()) {
       if (info.toolCallId !== null && info.toolCallId === callId) {
         return info;
       }
@@ -363,22 +362,22 @@ class SubagentStore {
     return undefined;
   };
 
-  getBySubagentId = (subagentId: string, parentAgentId?: string): SubagentInfo | undefined => {
+  const getBySubagentId = (subagentId: string, parentAgentId?: string): SubagentInfo | undefined => {
     if (subagentId === "") return undefined;
     if (parentAgentId !== undefined && parentAgentId !== "") {
-      return this.byKey.get(`${parentAgentId}:${subagentId}`);
+      return byKey.get(`${parentAgentId}:${subagentId}`);
     }
-    for (const info of this.byKey.values()) {
+    for (const info of byKey.values()) {
       if (info.subagentId === subagentId) return info;
     }
     return undefined;
   };
 
   /** Return all tracked sub-agents belonging strictly to `parentAgentId`. */
-  listByParent = (parentAgentId: string): SubagentInfo[] => {
+  const listByParent = (parentAgentId: string): SubagentInfo[] => {
     if (parentAgentId === "") return [];
     const result: SubagentInfo[] = [];
-    for (const info of this.byKey.values()) {
+    for (const info of byKey.values()) {
       if (info.parentAgentId === parentAgentId) {
         result.push(info);
       }
@@ -386,48 +385,48 @@ class SubagentStore {
     return result;
   };
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
-    if (this.listeners.size === 1) {
-      this.startSync();
+  const subscribe = (listener: () => void): (() => void) => {
+    listeners.add(listener);
+    if (listeners.size === 1) {
+      startSync();
     }
     return () => {
-      this.listeners.delete(listener);
-      if (this.listeners.size === 0) {
-        this.stopSync();
+      listeners.delete(listener);
+      if (listeners.size === 0) {
+        stopSync();
       }
     };
   };
 
-  bindClient = (client: Partial<SubagentSyncClient> | null): (() => void) => {
-    if (this.boundClient === client) {
+  const bindClient = (client: Partial<SubagentSyncClient> | null): (() => void) => {
+    if (boundClient === client) {
       return () => {
-        if (this.boundClient === client) {
-          this.stopSync();
-          this.boundClient = null;
+        if (boundClient === client) {
+          stopSync();
+          boundClient = null;
         }
       };
     }
-    this.stopSync();
-    this.boundClient = client;
-    if (this.listeners.size > 0) {
-      this.startSync();
+    stopSync();
+    boundClient = client;
+    if (listeners.size > 0) {
+      startSync();
     }
     return () => {
-      if (this.boundClient === client) {
-        this.stopSync();
-        this.boundClient = null;
+      if (boundClient === client) {
+        stopSync();
+        boundClient = null;
       }
     };
   };
 
-  private startSync(): void {
-    if (this.syncActive) return;
-    const client = this.boundClient;
+  function startSync(): void {
+    if (syncActive) return;
+    const client = boundClient;
     if (client === null || typeof client.subscribe !== "function") return;
 
-    this.syncActive = true;
-    const gen = ++this.syncGeneration;
+    syncActive = true;
+    const gen = ++syncGeneration;
     let receivedLiveEvent = false;
 
     try {
@@ -435,19 +434,19 @@ class SubagentStore {
         subagentCardsSubscription,
         {},
         (event) => {
-          if (gen !== this.syncGeneration) return;
+          if (gen !== syncGeneration) return;
           receivedLiveEvent = true;
           if (event.type === "snapshot") {
-            this.applySnapshot(event.items);
+            applySnapshot(event.items);
           } else if (event.type === "upsert") {
-            this.applyUpsert(event.item);
+            applyUpsert(event.item);
           }
         },
       );
-      this.subscriptionHandle = handle as SubscriptionHandle;
+      subscriptionHandle = handle as SubscriptionHandle;
     } catch (error) {
       report("subagent cards subscribe", error);
-      this.syncActive = false;
+      syncActive = false;
       return;
     }
 
@@ -455,9 +454,9 @@ class SubagentStore {
       try {
         void Promise.resolve(client.rpc(subagentCardsSnapshotRpc, {}))
           .then((result) => {
-            if (gen !== this.syncGeneration || receivedLiveEvent) return;
+            if (gen !== syncGeneration || receivedLiveEvent) return;
             if (result !== undefined && Array.isArray(result.items)) {
-              this.applySnapshot(result.items);
+              applySnapshot(result.items);
             }
           })
           .catch((error) => {
@@ -469,21 +468,37 @@ class SubagentStore {
     }
   }
 
-  private stopSync(): void {
-    this.syncActive = false;
-    this.syncGeneration += 1;
-    const handle = this.subscriptionHandle;
-    this.subscriptionHandle = null;
+  function stopSync(): void {
+    syncActive = false;
+    syncGeneration += 1;
+    const handle = subscriptionHandle;
+    subscriptionHandle = null;
     disposeHandle(handle);
   }
 
-  reset = (): void => {
-    this.stopSync();
-    this.boundClient = null;
-    this.byKey.clear();
-    this.listeners.clear();
-    this.version = 0;
+  const reset = (): void => {
+    stopSync();
+    boundClient = null;
+    byKey.clear();
+    listeners.clear();
+    version = 0;
+  };
+
+  return {
+    getVersion,
+    size,
+    hasClientSubscription,
+    applySnapshot,
+    applyUpsert,
+    getByCallId,
+    getBySubagentId,
+    listByParent,
+    subscribe,
+    bindClient,
+    reset,
   };
 }
 
-export const subagentStore = new SubagentStore();
+export type SubagentStore = ReturnType<typeof createSubagentStore>;
+
+export const subagentStore = createSubagentStore();

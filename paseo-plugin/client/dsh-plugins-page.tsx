@@ -1,5 +1,4 @@
 import {
-  Component,
   useCallback,
   useEffect,
   useMemo,
@@ -18,7 +17,7 @@ import {
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useTranslation } from "./i18n";
-import { report } from "./guard";
+import { createErrorBoundary } from "./guard";
 import {
   inspectSpecRpc,
   jobStatusRpc,
@@ -914,24 +913,7 @@ function DshPluginsPageBody({ theme, host, layout, openDisplaySettings }: DshPlu
  * RN's fatal handler, which aborts the process. Keep one malformed field or
  * host prop from taking the sidebar and every open agent down with it.
  */
-class SurfaceBoundary extends Component<
-  { fallback: ReactNode; children: ReactNode },
-  { failed: boolean }
-> {
-  state = { failed: false };
-
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true };
-  }
-
-  componentDidCatch(error: Error): void {
-    report("dsh plugins screen", error);
-  }
-
-  render(): ReactNode {
-    return this.state.failed ? this.props.fallback : this.props.children;
-  }
-}
+const SurfaceBoundary = createErrorBoundary("dsh plugins screen");
 
 export interface DshPluginsPageProps extends PluginSurfaceProps {
   /** Opens the display settings; the header shows no button without it. */
