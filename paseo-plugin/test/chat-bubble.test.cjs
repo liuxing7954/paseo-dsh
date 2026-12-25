@@ -76,7 +76,7 @@ test('dsh-chat-bubble renders assistant replies as bubbles and is gated only by 
     assert.equal(complete.items.length, 1);
     assert.equal(complete.items[0].type, 'plugin');
     assert.equal(complete.items[0].kind, CHAT_BUBBLE_RENDERER_KIND);
-    assert.deepEqual(complete.items[0].data, { role: 'assistant', text: 'Hello **world**', phase: 'complete' });
+    assert.deepEqual(complete.items[0].data, { role: 'assistant', text: 'Hello **world**', messageId: 'm1', phase: 'complete' });
     assert.equal(chatBubbleSchema.safeParse(complete.items[0].data).success, true);
 
     // Empty/whitespace snapshots stay native; each transformer only claims its own item type.
@@ -95,7 +95,7 @@ test('dsh-chat-bubble renders assistant replies as bubbles and is gated only by 
 
     // Streaming snapshots update the bubble text and keep the phase.
     const streaming = assistantTransform({ item: { ...assistant, text: 'Hel' }, phase: 'streaming' });
-    assert.deepEqual(streaming.items[0].data, { role: 'assistant', text: 'Hel', phase: 'streaming' });
+    assert.deepEqual(streaming.items[0].data, { role: 'assistant', text: 'Hel', messageId: 'm1', phase: 'streaming' });
 
     // Turning chatBubbles off detaches both transformers and stops claiming rows.
     applyTimelineStyle({ ...TIMELINE_STYLE_DEFAULTS, chatBubbles: false });
@@ -118,4 +118,47 @@ test('dsh-chat-bubble renders assistant replies as bubbles and is gated only by 
     cleanup();
     assert.equal(active.size, 0);
   }
+});
+
+const { hasUiFence, segmentBubbleMessage } = require('../client/chat-bubble-segments.ts');
+
+test('segmentBubbleMessage splits prose and ui/app fences for inline genui rendering', () => {
+  const plain = '普通回复没有块';
+  assert.equal(hasUiFence(plain), false);
+  assert.deepEqual(segmentBubbleMessage(plain), [{ kind: 'text', text: plain }]);
+
+  const mixed = [
+    '先看总结：',
+    '',
+    '```ui',
+    'Card("标题", [Metric("MRR", "42")])',
+    '```',
+    '',
+    '上面是卡片。',
+    '```ts',
+    'const notUi = 1;',
+    '```',
+    '```app',
+    '<html><body>hi</body></html>',
+    '```',
+    '末尾说明',
+  ].join('\n');
+  assert.equal(hasUiFence(mixed), true);
+  const segs = segmentBubbleMessage(mixed);
+  assert.deepEqual(segs.map((s) => s.kind), ['text', 'block', 'text', 'block', 'text']);
+  assert.equal(segs[1].language, 'ui');
+  assert.equal(segs[1].complete, true);
+  assert.equal(segs[1].fenceIndex, 0);
+  assert.equal(segs[1].code, 'Card("标题", [Metric("MRR", "42")])');
+  assert.equal(segs[3].language, 'app');
+  assert.equal(segs[3].fenceIndex, 1);
+  assert.equal(segs[4].text, '末尾说明');
+
+  // Streaming with an unclosed trailing ui fence still emits a block segment with complete=false.
+  const partial = '开头\n\n```ui\nCard("A"';
+  const psegs = segmentBubbleMessage(partial);
+  assert.deepEqual(psegs, [
+    { kind: 'text', text: '开头' },
+    { kind: 'block', language: 'ui', code: 'Card("A"', complete: false, fenceIndex: 0 },
+  ]);
 });
