@@ -78,7 +78,15 @@
     },
     "chatBubble": {
       "roleUser": "Task",
-      "roleAssistant": "Reply"
+      "roleAssistant": "Reply",
+      "openImage": "Open image preview",
+      "closeImage": "Close preview",
+      "imageLoadFailed": "Failed to load image",
+      "imageRetry": "Tap to retry",
+      "zoomIn": "Zoom in",
+      "zoomReset": "Fit screen",
+      "prevImage": "Previous image",
+      "nextImage": "Next image"
     },
     "subagentPanel": {
       "title": "Sub-agents",
@@ -293,6 +301,22 @@
       "command-failed": "The dsh command failed.",
       "request-failed": "The request failed.",
       "render": "This screen failed to render. Reopen it; if it happens again, check the daemon log."
+    }
+  },
+  "composer": {
+    "chatUi": {
+      "pillLabel": "Chat UI",
+      "pillLabelOff": "Chat UI · Off",
+      "title": "Chat UI",
+      "subtitle": "Toggle conversation display options live",
+      "timelineLabel": "Timeline optimization",
+      "timelineHint": "Compact tool & thinking rows with detail drawer",
+      "bubblesLabel": "Chat bubbles",
+      "bubblesHint": "Task & reply bubbles with images and GenUI",
+      "subagentCardsLabel": "Sub-agent cards",
+      "subagentCardsHint": "Live sub-agent task cards and detail panel",
+      "openDisplaySettings": "More display settings…",
+      "saveFailed": "Could not save setting"
     }
   }
 }

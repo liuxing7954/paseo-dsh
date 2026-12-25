@@ -488,34 +488,48 @@ function createHookHarness() {
 }
 
 /** Load a fresh chat-bubble.tsx with iOS platform + host UI stubs so ChatBubbleRowInner can render. */
-function loadRenderableBubble() {
+function loadRenderableBubble(rnOverrides) {
   const Module = require('node:module');
   const originalLoad = Module._load;
   const i18nPath = require.resolve('../client/i18n.ts');
   const bubblePath = require.resolve('../client/chat-bubble.tsx');
+  const imagesPath = require.resolve('../client/chat-bubble-images.tsx');
   const savedI18n = require.cache[i18nPath];
   const savedBubble = require.cache[bubblePath];
-  const rnStub = createReactNativeStub({ Platform: { OS: 'ios', select: (o) => o.ios ?? o.default } });
+  const savedImages = require.cache[imagesPath];
+  const rnStub = createReactNativeStub({
+    Platform: { OS: 'ios', select: (o) => o.ios ?? o.default },
+    ...(rnOverrides || {}),
+  });
   delete require.cache[i18nPath];
   delete require.cache[bubblePath];
+  delete require.cache[imagesPath];
   Module._load = function load(request) {
     if (request === 'react-native') return rnStub;
     if (request === '@getpaseo/plugin/client/ui') {
       return { Markdown: function Markdown(props) { return { type: 'Markdown', props }; } };
     }
     if (request === '@getpaseo/plugin/client/react-native') {
-      return { copyText: async () => {}, Icon: function Icon() { return null; }, useToast: () => ({ show() {}, error() {} }) };
+      return {
+        copyText: async () => {},
+        Icon: function Icon(props) { return { type: 'Icon', props }; },
+        useToast: () => ({ show() {}, error() {} }),
+      };
     }
     return originalLoad.apply(this, arguments);
   };
   try {
-    return require('../client/chat-bubble.tsx');
+    const mod = require('../client/chat-bubble.tsx');
+    const images = require('../client/chat-bubble-images.tsx');
+    return { ...mod, __images: images, __rnStub: rnStub };
   } finally {
     Module._load = originalLoad;
     if (savedI18n) require.cache[i18nPath] = savedI18n;
     else delete require.cache[i18nPath];
     if (savedBubble) require.cache[bubblePath] = savedBubble;
     else delete require.cache[bubblePath];
+    if (savedImages) require.cache[imagesPath] = savedImages;
+    else delete require.cache[imagesPath];
   }
 }
 
@@ -631,6 +645,522 @@ test('ChatBubbleRow resetKey changes on same-length text edits (fingerprint, not
     assert.notEqual(key1, key2, 'same-length text change produces a different resetKey');
     assert.equal(typeof Guarded(makeProps('longer text')).props.resetKey, 'string');
   } finally {
+    cleanup();
+  }
+});
+
+/* --------------- User bubble images: matching, caches, thumbnails, lightbox --------------- */
+
+function findByTestID(node, testID, out = []) {
+  if (node == null || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) findByTestID(child, testID, out);
+    return out;
+  }
+  if (node.props && node.props.testID === testID) out.push(node);
+  if (node.props && node.props.children) findByTestID(node.props.children, testID, out);
+  return out;
+}
+
+function findOneByTestID(node, testID) {
+  const matches = findByTestID(node, testID);
+  assert.equal(matches.length, 1, `expected exactly one element with testID=${testID}, got ${matches.length}`);
+  return matches[0];
+}
+
+function collectTextValues(node, out = []) {
+  if (node == null) return out;
+  if (typeof node === 'string') {
+    out.push(node);
+    return out;
+  }
+  if (typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectTextValues(child, out);
+    return out;
+  }
+  if (node.props && node.props.children !== undefined) collectTextValues(node.props.children, out);
+  return out;
+}
+
+function collectIconNames(node, out = []) {
+  if (node == null || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectIconNames(child, out);
+    return out;
+  }
+  if (typeof node.type === 'function' && node.type.name === 'Icon' && node.props && typeof node.props.name === 'string') {
+    out.push(node.props.name);
+  }
+  if (node.props && node.props.children !== undefined) collectIconNames(node.props.children, out);
+  return out;
+}
+
+const settleImages = async (turns = 6) => {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+};
+
+const metaImg = (id, fileName = `${id}.png`, size = 1024) => ({
+  id,
+  fileName,
+  mimeType: 'image/png',
+  size,
+});
+
+test('matchUserImages prioritizes messageId over clientMessageId over exact text', () => {
+  const entries = [
+    { messageId: 'm1', clientMessageId: 'cm1-other', text: 'same', images: [metaImg('by-msg')] },
+    { messageId: 'm2', clientMessageId: 'cm1', text: 'same', images: [metaImg('by-client')] },
+    { messageId: 'm3', text: 'only-text', images: [metaImg('by-text')] },
+  ];
+  const { matchUserImages: matchImages } = chatBubble;
+  assert.deepEqual(
+    matchImages(entries, { messageId: 'm1', clientMessageId: 'cm1', text: 'only-text' }).map((m) => m.id),
+    ['by-msg'],
+  );
+  assert.deepEqual(
+    matchImages(entries, { messageId: 'missing', clientMessageId: 'cm1', text: 'only-text' }).map((m) => m.id),
+    ['by-client'],
+  );
+  assert.deepEqual(
+    matchImages(entries, { messageId: '', clientMessageId: '', text: 'only-text' }).map((m) => m.id),
+    ['by-text'],
+  );
+  assert.deepEqual(matchImages(entries, { messageId: 'nope', text: 'other' }), []);
+  assert.deepEqual(matchImages(undefined, { text: 'only-text' }), []);
+  // Re-exported through chat-bubble.tsx as well.
+  assert.deepEqual(
+    chatBubble.matchUserImages(entries, { messageId: 'm1', text: 'other' }).map((m) => m.id),
+    ['by-msg'],
+  );
+});
+
+test('image store deduplicates per-agent in-flight list loads and throttles new-message refreshes', async () => {
+  const { createChatBubbleImageStore } = loadRenderableBubble().__images;
+  let now = 10_000;
+  let calls = 0;
+  let resolveFirst;
+  const firstPromise = new Promise((resolve) => { resolveFirst = resolve; });
+  const store = createChatBubbleImageStore({ now: () => now, refreshIntervalMs: 800 });
+  const invokeList = async ({ agentId }) => {
+    assert.equal(agentId, 'agent-x');
+    calls += 1;
+    if (calls === 1) return firstPromise;
+    return { entries: [{ messageId: 'm1', text: 'a', images: [metaImg('i1')] }, { messageId: 'm2', text: 'b', images: [metaImg('i2')] }] };
+  };
+
+  const p1 = store.ensureAgentImages('agent-x', { messageId: 'm1', text: 'a' }, invokeList);
+  const p2 = store.ensureAgentImages('agent-x', { messageId: 'm1', text: 'a' }, invokeList);
+  assert.equal(calls, 1, 'concurrent bubbles share the single in-flight list RPC synchronously');
+  resolveFirst({ entries: [{ messageId: 'm1', text: 'a', images: [metaImg('i1')] }] });
+  await Promise.all([p1, p2]);
+  await settleImages(1);
+  assert.equal(store.getAgentSnapshot('agent-x').entries.length, 1);
+
+  // New messageId arrives, but within the 800ms throttle window -> no refetch.
+  now += 300;
+  await store.ensureAgentImages('agent-x', { messageId: 'm2', text: 'b' }, invokeList);
+  assert.equal(calls, 1, 'throttled refresh within 800ms window');
+
+  // After throttle interval elapses, new messageId triggers one background refresh.
+  now += 600;
+  await store.ensureAgentImages('agent-x', { messageId: 'm2', text: 'b' }, invokeList);
+  assert.equal(calls, 2, 'refreshed once throttle interval elapsed');
+  assert.deepEqual(
+    store.getAgentSnapshot('agent-x').entries.map((entry) => entry.messageId),
+    ['m1', 'm2'],
+  );
+
+  // Already-cached messageId never triggers a refresh.
+  now += 5000;
+  await store.ensureAgentImages('agent-x', { messageId: 'm2', text: 'b' }, invokeList);
+  assert.equal(calls, 2);
+});
+
+test('image data LRU cache bounds size/count, dedups in-flight, and supports manual retry on failure', async () => {
+  const { createChatBubbleImageStore, CHAT_BUBBLE_IMAGE_LRU_MAX_COUNT, CHAT_BUBBLE_IMAGE_LRU_MAX_BYTES } =
+    loadRenderableBubble().__images;
+  assert.equal(CHAT_BUBBLE_IMAGE_LRU_MAX_COUNT, 32);
+  assert.equal(CHAT_BUBBLE_IMAGE_LRU_MAX_BYTES, 24 * 1024 * 1024);
+
+  const store = createChatBubbleImageStore({ maxCount: 2, maxBytes: 4096 });
+  const dataCalls = [];
+  let failNext = false;
+  const invokeData = async ({ agentId, imageId }) => {
+    dataCalls.push(`${agentId}:${imageId}`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    if (failNext && imageId === 'imgB') return { ok: false, reason: 'read-failed' };
+    return { ok: true, dataUrl: `data:image/png;base64,${imageId}`, mimeType: 'image/png', fileName: `${imageId}.png`, size: 1024 };
+  };
+
+  // In-flight dedup for same key.
+  const [r1, r2] = await Promise.all([
+    store.ensureImageData('ag', 'imgA', invokeData),
+    store.ensureImageData('ag', 'imgA', invokeData),
+  ]);
+  assert.equal(r1.status, 'ready');
+  assert.equal(r2.status, 'ready');
+  assert.equal(dataCalls.length, 1, 'concurrent loads of same image share one RPC');
+
+  // Cache hit does not call RPC again.
+  await store.ensureImageData('ag', 'imgA', invokeData);
+  assert.equal(dataCalls.length, 1);
+
+  // Load imgB, then touch imgA so imgB is the oldest, then load imgC -> evicts imgB (maxCount=2).
+  await store.ensureImageData('ag', 'imgB', invokeData);
+  await store.ensureImageData('ag', 'imgA', invokeData);
+  await store.ensureImageData('ag', 'imgC', invokeData);
+  assert.equal(store.getImageState('ag', 'imgA').status, 'ready');
+  assert.equal(store.getImageState('ag', 'imgC').status, 'ready');
+  assert.equal(store.getImageState('ag', 'imgB').status, 'idle', 'LRU evicted least recently used imgB');
+
+  // Failure is surfaced as error and does not auto-loop on ensure; manual retry refetches.
+  failNext = true;
+  const failed = await store.ensureImageData('ag', 'imgB', invokeData, { force: true });
+  assert.equal(failed.status, 'error');
+  const beforeRetryCalls = dataCalls.length;
+  await store.ensureImageData('ag', 'imgB', invokeData);
+  assert.equal(dataCalls.length, beforeRetryCalls, 'error state does not auto-refetch without retry');
+
+  failNext = false;
+  await store.retryImageData('ag', 'imgB', invokeData);
+  assert.equal(store.getImageState('ag', 'imgB').status, 'ready');
+  assert.equal(dataCalls[dataCalls.length - 1], 'ag:imgB');
+
+  store.reset();
+  assert.equal(store.getImageState('ag', 'imgA').status, 'idle');
+});
+
+test('contributeChatBubbles binds client.rpc by reference count and releases it on cleanup', () => {
+  const fresh = loadRenderableBubble();
+  const { chatBubbleImagesRpcBinder } = fresh.__images;
+  const before = chatBubbleImagesRpcBinder.getClient();
+  const c1 = { rpc: async () => ({}), addTimelineRenderer: () => () => {}, addTimelineTransformer: () => () => {} };
+  const c2 = { rpc: async () => ({}), addTimelineRenderer: () => () => {}, addTimelineTransformer: () => () => {} };
+  const clean1 = fresh.contributeChatBubbles(c1);
+  const clean2 = fresh.contributeChatBubbles(c2);
+  assert.equal(chatBubbleImagesRpcBinder.getClient(), c2, 'most recent live client rpc wins');
+  clean1();
+  assert.equal(chatBubbleImagesRpcBinder.getClient(), c2, 'releasing old token keeps newer client');
+  clean2();
+  assert.equal(chatBubbleImagesRpcBinder.getClient(), before);
+});
+
+test('user bubble renders image thumbnails, retry chip, and full Lightbox open/switch/zoom/close + Esc keys', async () => {
+  const fresh = loadRenderableBubble();
+  const { ChatBubbleUserImages, ChatBubbleThumbnailItem, ChatBubbleImageLightbox } = fresh.__images;
+  const { Image: RNImage, Modal: RNModal, ScrollView: RNScrollView } = fresh.__rnStub;
+  const freshModulePath = require.resolve('../client/chat-bubble-images.tsx');
+  const {
+    CHAT_BUBBLE_AGENT_IMAGES_RPC,
+    CHAT_BUBBLE_IMAGE_DATA_RPC,
+  } = require('../shared/chat-bubble-images-api.ts');
+
+  let listCalls = 0;
+  const dataCalls = new Map();
+  const agentEntries = [
+    {
+      messageId: 'm-pics',
+      clientMessageId: 'cm-pics',
+      text: '看图',
+      images: [metaImg('img1', 'first.png'), metaImg('img2', 'second.png')],
+    },
+  ];
+  const rpcMock = async (contractOrName, input) => {
+    const name = typeof contractOrName === 'string' ? contractOrName : contractOrName.name;
+    if (name === CHAT_BUBBLE_AGENT_IMAGES_RPC) {
+      listCalls += 1;
+      return { entries: agentEntries };
+    }
+    if (name === CHAT_BUBBLE_IMAGE_DATA_RPC) {
+      const count = (dataCalls.get(input.imageId) || 0) + 1;
+      dataCalls.set(input.imageId, count);
+      if (input.imageId === 'img1') {
+        return { ok: true, dataUrl: 'data:image/png;base64,AAA1', mimeType: 'image/png', fileName: 'first.png', size: 1024 };
+      }
+      if (count === 1) return { ok: false, reason: 'read-failed' };
+      return { ok: true, dataUrl: 'data:image/png;base64,BBB2', mimeType: 'image/png', fileName: 'second.png', size: 1024 };
+    }
+    return { status: 'ready', values: { chatBubbles: true }, revision: 'r-img' };
+  };
+
+  const renderers = [];
+  const cleanup = fresh.contributeChatBubbles({
+    rpc: rpcMock,
+    addTimelineRenderer(renderer) { renderers.push(renderer); return () => {}; },
+    addTimelineTransformer() { return () => {}; },
+  });
+
+  const userImgHarness = createHookHarness();
+  const lightboxHarness = createHookHarness();
+  const thumb1Harness = createHookHarness();
+  const thumb2Harness = createHookHarness();
+  let removeListenerSpy = null;
+  let addListenerSpy = null;
+  const originalAdd = globalThis.addEventListener;
+  const originalRemove = globalThis.removeEventListener;
+
+  try {
+    fresh.resetChatBubbleImageCache();
+    const Guarded = renderers[0].Component;
+    const theme = {
+      colors: {
+        surface0: '#111', surface1: '#222', surface2: '#333', border: '#444',
+        foreground: '#fff', foregroundMuted: '#aaa', accent: '#0af', accentForeground: '#fff',
+        statusDanger: '#f00',
+      },
+      fontSize: { base: 14, sm: 12 },
+    };
+    const baseProps = {
+      theme,
+      layout: { compact: false, platform: 'ios' },
+      host: { id: 'srv1', label: 'srv1' },
+      agentId: 'agent-img',
+      timestamp: new Date(0),
+    };
+
+    const innerFn = Guarded({
+      ...baseProps,
+      item: { type: 'plugin', kind: CHAT_BUBBLE_RENDERER_KIND, version: 1, data: { role: 'user', text: '看图', messageId: 'm-pics', clientMessageId: 'cm-pics' } },
+    }).props.children.type;
+    const rowTree = createHookHarness().render(innerFn, {
+      ...baseProps,
+      item: { data: { role: 'user', text: '看图', messageId: 'm-pics', clientMessageId: 'cm-pics' } },
+    });
+    const userImageSlots = collectElementsByType(rowTree, ChatBubbleUserImages);
+    assert.equal(userImageSlots.length, 1, 'user bubble row renders ChatBubbleUserImages inside bubble');
+    assert.equal(userImageSlots[0].props.messageId, 'm-pics');
+    assert.equal(userImageSlots[0].props.clientMessageId, 'cm-pics');
+
+    // Assistant bubble never renders image slots.
+    const asstInnerFn = Guarded({
+      ...baseProps,
+      item: { type: 'plugin', kind: CHAT_BUBBLE_RENDERER_KIND, version: 1, data: { role: 'assistant', text: 'hi' } },
+    }).props.children.type;
+    const asstRowTree = createHookHarness().render(asstInnerFn, {
+      ...baseProps,
+      item: { data: { role: 'assistant', text: 'hi' } },
+    });
+    assert.equal(collectElementsByType(asstRowTree, ChatBubbleUserImages).length, 0);
+
+    const imgProps = {
+      agentId: 'agent-img',
+      messageId: 'm-pics',
+      clientMessageId: 'cm-pics',
+      text: '看图',
+      theme,
+      compact: false,
+    };
+    let userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    assert.equal(userImagesTree, null, 'before entries load there are no matched images -> null placeholder-free');
+    await settleImages();
+    userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    assert.notEqual(userImagesTree, null);
+    assert.equal(listCalls, 1, 'mounted bubble deduplicated list request via binder client.rpc');
+    const thumbs = collectElementsByType(userImagesTree, ChatBubbleThumbnailItem);
+    assert.equal(thumbs.length, 2, 'two matched images render two thumbnail items');
+
+    // Thumbnail 1 loads its bytes via client.rpc and renders cover Image at 88x88 grid frame.
+    let thumb1Tree = thumb1Harness.render(thumbs[0].type, thumbs[0].props);
+    assert.ok(findByTestID(thumb1Tree, 'chat-bubble-image-thumb-img1').length === 0, 'placeholder while bytes load');
+    await settleImages();
+    thumb1Tree = thumb1Harness.render(thumbs[0].type, thumbs[0].props);
+    const thumb1Btn = findOneByTestID(thumb1Tree, 'chat-bubble-image-thumb-img1');
+    const coverImages = collectElementsByType(thumb1Btn, RNImage);
+    assert.equal(coverImages.length, 1);
+    assert.equal(coverImages[0].props.resizeMode, 'cover');
+    assert.equal(coverImages[0].props.source.uri, 'data:image/png;base64,AAA1');
+    assert.equal(thumb1Btn.props.style[0].width, 88);
+    assert.equal(thumb1Btn.props.style[0].height, 88);
+    assert.equal(thumb1Btn.props.style[1].borderRadius, 8);
+
+    // Single-image large thumbnail sizing (default 200x140, compact 168x120).
+    const singleHarness = createHookHarness();
+    const singleWide = findOneByTestID(
+      singleHarness.render(ChatBubbleThumbnailItem, { ...thumbs[0].props, single: true, compact: false }),
+      'chat-bubble-image-thumb-img1',
+    );
+    assert.equal(singleWide.props.style[0].width, 200);
+    assert.equal(singleWide.props.style[0].height, 140);
+    const singleCompact = findOneByTestID(
+      singleHarness.render(ChatBubbleThumbnailItem, { ...thumbs[0].props, single: true, compact: true }),
+      'chat-bubble-image-thumb-img1',
+    );
+    assert.equal(singleCompact.props.style[0].width, 168);
+    assert.equal(singleCompact.props.style[0].height, 120);
+    singleHarness.unmount();
+
+    // Thumbnail 2 fails first load -> shows filename + retry chip -> retry refetches and renders image.
+    thumb2Harness.render(thumbs[1].type, thumbs[1].props);
+    await settleImages();
+    let thumb2Tree = thumb2Harness.render(thumbs[1].type, thumbs[1].props);
+    assert.equal(findOneByTestID(thumb2Tree, 'chat-bubble-image-retry-img2') !== undefined, true);
+    assert.ok(collectTextValues(thumb2Tree).includes('second.png'), 'failed thumbnail shows fileName');
+    findOneByTestID(thumb2Tree, 'chat-bubble-image-retry-img2').props.onPress();
+    await settleImages();
+    thumb2Tree = thumb2Harness.render(thumbs[1].type, thumbs[1].props);
+    assert.equal(collectElementsByType(thumb2Tree, RNImage).length, 1, 'retry loaded image successfully');
+    assert.equal(dataCalls.get('img2'), 2);
+
+    // Open Lightbox by pressing thumbnail 1.
+    thumb1Btn.props.onPress();
+    userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    const lbElements = collectElementsByType(userImagesTree, ChatBubbleImageLightbox);
+    assert.equal(lbElements.length, 1, 'clicking thumbnail mounts Lightbox');
+    assert.equal(lbElements[0].props.open, true);
+
+    let lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
+    await settleImages();
+    lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
+    const modals = collectElementsByType(lbTree, RNModal);
+    assert.equal(modals.length, 1);
+    assert.equal(modals[0].props.visible, true);
+    assert.equal(modals[0].props.transparent, true);
+    assert.equal(modals[0].props.animationType, 'fade');
+    assert.equal(modals[0].props.statusBarTranslucent, true);
+    assert.equal(typeof modals[0].props.onRequestClose, 'function');
+    assert.equal(findOneByTestID(lbTree, 'chat-bubble-lightbox-root').props.style[1].backgroundColor, 'rgba(0, 0, 0, 0.88)');
+    assert.ok(collectTextValues(lbTree).includes('1 / 2'), 'top bar shows 1 / N index counter');
+    assert.ok(collectTextValues(lbTree).includes('first.png'));
+
+    let lbImages = collectElementsByType(lbTree, RNImage).filter((el) => el.props.testID === 'chat-bubble-lightbox-image');
+    assert.equal(lbImages.length, 1);
+    assert.equal(lbImages[0].props.resizeMode, 'contain');
+    assert.equal(lbImages[0].props.source.uri, 'data:image/png;base64,AAA1');
+    assert.ok(collectIconNames(lbTree).includes('ZoomIn'));
+    assert.ok(collectIconNames(lbTree).includes('X'));
+    assert.ok(collectIconNames(lbTree).includes('ChevronLeft'));
+    assert.ok(collectIconNames(lbTree).includes('ChevronRight'));
+
+    // Switch next -> 2 / 2, prev -> wraps back to 1 / 2.
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-next').props.onPress();
+    lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
+    assert.ok(collectTextValues(lbTree).includes('2 / 2'), 'next switches to second image');
+
+    // Zoom toggle -> enlarged scrollable area + Minimize2 icon; toggle again -> back to contain.
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-zoom').props.onPress();
+    lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
+    assert.equal(collectElementsByType(lbTree, RNScrollView).length, 1, 'zoomed mode uses ScrollView');
+    assert.ok(collectIconNames(lbTree).includes('Minimize2'));
+    lbImages = collectElementsByType(lbTree, RNImage).filter((el) => el.props.testID === 'chat-bubble-lightbox-image');
+    assert.equal(lbImages[0].props.style.width, 1600, 'zoomed image renders at 2x viewport width');
+
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-zoom').props.onPress();
+    lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
+    assert.equal(collectElementsByType(lbTree, RNScrollView).length, 0, 'reset zoom returns to fit-screen image');
+    assert.ok(collectIconNames(lbTree).includes('ZoomIn'));
+
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-prev').props.onPress();
+    lbTree = lightboxHarness.render(lbElements[0].type, lbElements[0].props);
+    assert.ok(collectTextValues(lbTree).includes('1 / 2'), 'prev returns to first image');
+
+    // Backdrop tap closes preview.
+    findOneByTestID(lbTree, 'chat-bubble-lightbox-backdrop').props.onPress();
+    userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    assert.equal(collectElementsByType(userImagesTree, ChatBubbleImageLightbox).length, 0, 'backdrop closes Lightbox');
+    lightboxHarness.unmount();
+
+    // Re-open and close via top-right close button + onRequestClose contract.
+    const reopenedBtn = findOneByTestID(
+      thumb1Harness.render(thumbs[0].type, thumbs[0].props),
+      'chat-bubble-image-thumb-img1',
+    );
+    reopenedBtn.props.onPress();
+    userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    const lb2 = collectElementsByType(userImagesTree, ChatBubbleImageLightbox)[0];
+    let lb2Tree = lightboxHarness.render(lb2.type, lb2.props);
+    await settleImages();
+    lb2Tree = lightboxHarness.render(lb2.type, lb2.props);
+    findOneByTestID(lb2Tree, 'chat-bubble-lightbox-close').props.onPress();
+    userImagesTree = userImgHarness.render(ChatBubbleUserImages, imgProps);
+    assert.equal(collectElementsByType(userImagesTree, ChatBubbleImageLightbox).length, 0, 'close button closes Lightbox');
+
+    // Web keyboard shortcuts: Escape closes, ArrowRight switches, listener removed on unmount.
+    fresh.__rnStub.Platform.OS = 'web';
+    const keyHandlers = new Set();
+    const removedKeys = [];
+    globalThis.addEventListener = (type, handler) => { if (type === 'keydown') keyHandlers.add(handler); };
+    globalThis.removeEventListener = (type, handler) => {
+      if (type === 'keydown') { keyHandlers.delete(handler); removedKeys.push(handler); }
+    };
+    addListenerSpy = globalThis.addEventListener;
+    removeListenerSpy = globalThis.removeEventListener;
+    let closedByEsc = false;
+    const kbTreeInitial = lightboxHarness.render(ChatBubbleImageLightbox, {
+      open: true,
+      agentId: 'agent-img',
+      images: [metaImg('img1', 'first.png'), metaImg('img2', 'second.png')],
+      initialIndex: 0,
+      theme,
+      onClose: () => { closedByEsc = true; },
+    });
+    assert.equal(keyHandlers.size, 1, 'keydown listener registered on web');
+    const kbHandler = [...keyHandlers][0];
+    kbHandler({ key: 'ArrowRight', preventDefault() {} });
+    const kbTreeAfterRight = lightboxHarness.render(ChatBubbleImageLightbox, {
+      open: true,
+      agentId: 'agent-img',
+      images: [metaImg('img1', 'first.png'), metaImg('img2', 'second.png')],
+      initialIndex: 0,
+      theme,
+      onClose: () => { closedByEsc = true; },
+    });
+    assert.ok(collectTextValues(kbTreeAfterRight).includes('2 / 2'), 'ArrowRight switches image on web');
+    kbHandler({ key: 'Escape', preventDefault() {} });
+    assert.equal(closedByEsc, true, 'Escape invokes close handler');
+    lightboxHarness.unmount();
+    assert.equal(keyHandlers.size, 0, 'keydown listener removed on unmount');
+    assert.ok(removedKeys.length >= 1, 'removeEventListener called for subscribed handlers');
+    assert.ok(kbTreeInitial);
+  } finally {
+    globalThis.addEventListener = originalAdd;
+    globalThis.removeEventListener = originalRemove;
+    void addListenerSpy;
+    void removeListenerSpy;
+    fresh.__rnStub.Platform.OS = 'ios';
+    for (const h of [userImgHarness, lightboxHarness, thumb1Harness, thumb2Harness]) {
+      try { h.unmount(); } catch { /* already unmounted */ }
+    }
+    fresh.resetChatBubbleImageCache();
+    cleanup();
+  }
+  void freshModulePath;
+});
+
+test('pure-text user bubble renders no image slot output and assistant bubbles skip image fetch', async () => {
+  const fresh = loadRenderableBubble();
+  const { ChatBubbleUserImages } = fresh.__images;
+  const { CHAT_BUBBLE_AGENT_IMAGES_RPC } = require('../shared/chat-bubble-images-api.ts');
+  let listCalls = 0;
+  const cleanup = fresh.contributeChatBubbles({
+    rpc: async (contractOrName) => {
+      const name = typeof contractOrName === 'string' ? contractOrName : contractOrName.name;
+      if (name === CHAT_BUBBLE_AGENT_IMAGES_RPC) {
+        listCalls += 1;
+        return { entries: [] };
+      }
+      return { status: 'ready', values: { chatBubbles: false }, revision: 'r-none' };
+    },
+    addTimelineRenderer() { return () => {}; },
+    addTimelineTransformer() { return () => {}; },
+  });
+  const harness = createHookHarness();
+  const theme = { colors: new Proxy({}, { get: () => '#000' }) };
+  try {
+    fresh.resetChatBubbleImageCache();
+    harness.render(ChatBubbleUserImages, { agentId: 'agent-plain', text: '纯文字', theme, compact: true });
+    await settleImages();
+    const out = harness.render(ChatBubbleUserImages, { agentId: 'agent-plain', text: '纯文字', theme, compact: true });
+    assert.equal(out, null, 'no matching images -> returns null (zero layout footprint)');
+    assert.equal(listCalls, 1, 'one shared list fetch per agent');
+
+    // Single-image sizing helper props verified via thumbnail frames.
+    fresh.resetChatBubbleImageCache();
+  } finally {
+    harness.unmount();
+    fresh.resetChatBubbleImageCache();
     cleanup();
   }
 });

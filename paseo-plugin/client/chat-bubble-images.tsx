@@ -1,0 +1,1073 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { useRpc } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/react-native";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  Image,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from "react-native";
+import {
+  chatBubbleAgentImagesRpc,
+  chatBubbleImageDataRpc,
+  type ChatBubbleImageMeta,
+  type ChatBubbleUserImagesEntry,
+} from "../shared/chat-bubble-images-api";
+import { useTranslation } from "./i18n";
+
+export const CHAT_BUBBLE_IMAGE_LRU_MAX_COUNT = 32;
+export const CHAT_BUBBLE_IMAGE_LRU_MAX_BYTES = 24 * 1024 * 1024;
+export const CHAT_BUBBLE_IMAGES_REFRESH_INTERVAL_MS = 800;
+
+export type BubbleImageTarget = {
+  messageId?: string;
+  clientMessageId?: string;
+  text: string;
+};
+
+type ListRpcInvoker = (input: { agentId: string }) => Promise<unknown>;
+type DataRpcInvoker = (input: { agentId: string; imageId: string }) => Promise<unknown>;
+type Theme = PluginTheme;
+
+type AgentSnapshot = {
+  entries: ChatBubbleUserImagesEntry[];
+  loading: boolean;
+  lastFetchedAt: number;
+};
+
+type ImageEntryState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; dataUrl: string; sizeBytes: number }
+  | { status: "error"; reason?: string };
+
+const EMPTY_ENTRIES: ChatBubbleUserImagesEntry[] = [];
+const INITIAL_AGENT_SNAPSHOT: AgentSnapshot = {
+  entries: EMPTY_ENTRIES,
+  loading: false,
+  lastFetchedAt: 0,
+};
+const IDLE_IMAGE_STATE: ImageEntryState = { status: "idle" };
+
+function nonEmpty(value: string | undefined): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+/**
+ * Match a bubble's user message to its server-side image metadata entry.
+ * Priority: messageId exact -> clientMessageId exact -> text exact.
+ * Returns the matched entry's images array (empty array when nothing matches).
+ */
+export function matchUserImages(
+  entries: readonly ChatBubbleUserImagesEntry[] | null | undefined,
+  target: BubbleImageTarget,
+): ChatBubbleImageMeta[] {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  if (nonEmpty(target.messageId)) {
+    const byMessageId = entries.find((entry) => entry?.messageId === target.messageId);
+    if (byMessageId) return Array.isArray(byMessageId.images) ? byMessageId.images : [];
+  }
+  if (nonEmpty(target.clientMessageId)) {
+    const byClientMessageId = entries.find((entry) => entry?.clientMessageId === target.clientMessageId);
+    if (byClientMessageId) return Array.isArray(byClientMessageId.images) ? byClientMessageId.images : [];
+  }
+  if (typeof target.text === "string") {
+    const byText = entries.find((entry) => entry?.text === target.text && entry.images?.length > 0)
+      ?? entries.find((entry) => entry?.text === target.text);
+    if (byText) return Array.isArray(byText.images) ? byText.images : [];
+  }
+  return [];
+}
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(",");
+  const base64Length = comma >= 0 ? dataUrl.length - comma - 1 : dataUrl.length;
+  return Math.max(1, Math.round(base64Length * 0.75));
+}
+
+/**
+ * Factory store (closure-based, zero ES6 class) holding:
+ * - per-agent user-image metadata cache + in-flight list request dedup
+ *   + 800ms throttled background refresh when new message ids show up;
+ * - bounded LRU cache of fetched image data URLs (32 items / 24 MiB) with
+ *   in-flight dedup and manual-retry-friendly failure states.
+ */
+export function createChatBubbleImageStore(options?: {
+  maxCount?: number;
+  maxBytes?: number;
+  refreshIntervalMs?: number;
+  now?: () => number;
+}) {
+  const maxCount = options?.maxCount ?? CHAT_BUBBLE_IMAGE_LRU_MAX_COUNT;
+  const maxBytes = options?.maxBytes ?? CHAT_BUBBLE_IMAGE_LRU_MAX_BYTES;
+  const refreshIntervalMs = options?.refreshIntervalMs ?? CHAT_BUBBLE_IMAGES_REFRESH_INTERVAL_MS;
+  const now = options?.now ?? (() => Date.now());
+
+  let generation = 0;
+  const listeners = new Set<() => void>();
+  const agentSnapshots = new Map<string, AgentSnapshot>();
+  const listInFlight = new Map<string, Promise<ChatBubbleUserImagesEntry[]>>();
+  const imageStates = new Map<string, ImageEntryState>();
+  const dataInFlight = new Map<string, Promise<ImageEntryState>>();
+  let imageBytesTotal = 0;
+
+  function notify(): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch {
+        // A listener throwing must never break cache bookkeeping.
+      }
+    }
+  }
+
+  function imageKey(agentId: string, imageId: string): string {
+    return `${agentId}\0${imageId}`;
+  }
+
+  function getAgentSnapshot(agentId: string): AgentSnapshot {
+    return agentSnapshots.get(agentId) ?? INITIAL_AGENT_SNAPSHOT;
+  }
+
+  function getImageState(agentId: string, imageId: string): ImageEntryState {
+    return imageStates.get(imageKey(agentId, imageId)) ?? IDLE_IMAGE_STATE;
+  }
+
+  function setAgentSnapshot(agentId: string, next: AgentSnapshot): void {
+    agentSnapshots.set(agentId, next);
+  }
+
+  function evictImagesIfNeeded(protectKey: string): void {
+    for (const key of imageStates.keys()) {
+      if (imageStates.size <= maxCount && imageBytesTotal <= maxBytes) break;
+      if (key === protectKey && imageStates.size === 1) break;
+      const value = imageStates.get(key);
+      if (value?.status === "ready") imageBytesTotal -= value.sizeBytes;
+      imageStates.delete(key);
+    }
+  }
+
+  function touchImageLru(key: string, value: ImageEntryState): void {
+    imageStates.delete(key);
+    imageStates.set(key, value);
+  }
+
+  function loadAgentImages(
+    agentId: string,
+    invokeList: ListRpcInvoker,
+  ): Promise<ChatBubbleUserImagesEntry[]> {
+    const existingFlight = listInFlight.get(agentId);
+    if (existingFlight) return existingFlight;
+    const prev = agentSnapshots.get(agentId) ?? INITIAL_AGENT_SNAPSHOT;
+    const gen = generation;
+    let invokePromise: Promise<unknown>;
+    try {
+      invokePromise = Promise.resolve(invokeList({ agentId }));
+    } catch (error) {
+      invokePromise = Promise.reject(error);
+    }
+    const promise = invokePromise
+      .then((result) => {
+        if (gen !== generation) return prev.entries;
+        const rawEntries = (result as { entries?: unknown } | null | undefined)?.entries;
+        const entries = Array.isArray(rawEntries) ? (rawEntries as ChatBubbleUserImagesEntry[]) : [];
+        setAgentSnapshot(agentId, { entries, loading: false, lastFetchedAt: now() });
+        return entries;
+      })
+      .catch(() => {
+        if (gen !== generation) return prev.entries;
+        setAgentSnapshot(agentId, {
+          entries: prev.entries,
+          loading: false,
+          lastFetchedAt: prev.lastFetchedAt,
+        });
+        return prev.entries;
+      })
+      .then((entries) => {
+        listInFlight.delete(agentId);
+        if (gen === generation) notify();
+        return entries;
+      });
+    // Register in-flight BEFORE notifying so synchronous re-render effects dedup.
+    listInFlight.set(agentId, promise);
+    setAgentSnapshot(agentId, { ...prev, loading: true });
+    notify();
+    return promise;
+  }
+
+  function ensureAgentImages(
+    agentId: string,
+    target: BubbleImageTarget,
+    invokeList: ListRpcInvoker | null,
+  ): Promise<ChatBubbleUserImagesEntry[]> {
+    if (!agentId || invokeList === null) return Promise.resolve(EMPTY_ENTRIES);
+    const existingFlight = listInFlight.get(agentId);
+    if (existingFlight) return existingFlight;
+    const state = agentSnapshots.get(agentId);
+    if (!state) return loadAgentImages(agentId, invokeList);
+
+    const missingMessageId = nonEmpty(target.messageId)
+      && !state.entries.some((entry) => entry.messageId === target.messageId);
+    const missingClientMessageId = nonEmpty(target.clientMessageId)
+      && !state.entries.some((entry) => entry.clientMessageId === target.clientMessageId);
+    if (
+      (missingMessageId || missingClientMessageId)
+      && now() - state.lastFetchedAt >= refreshIntervalMs
+    ) {
+      return loadAgentImages(agentId, invokeList);
+    }
+    return Promise.resolve(state.entries);
+  }
+
+  function ensureImageData(
+    agentId: string,
+    imageId: string,
+    invokeData: DataRpcInvoker | null,
+    opts?: { force?: boolean },
+  ): Promise<ImageEntryState> {
+    const key = imageKey(agentId, imageId);
+    const force = opts?.force === true;
+    if (!agentId || !imageId || invokeData === null) return Promise.resolve(getImageState(agentId, imageId));
+
+    const existingFlight = dataInFlight.get(key);
+    if (existingFlight) return existingFlight;
+    const current = imageStates.get(key);
+    if (current?.status === "ready") {
+      if (!force) {
+        touchImageLru(key, current);
+        return Promise.resolve(current);
+      }
+    } else if (current?.status === "error" && !force) {
+      return Promise.resolve(current);
+    }
+
+    const gen = generation;
+    let invokePromise: Promise<unknown>;
+    try {
+      invokePromise = Promise.resolve(invokeData({ agentId, imageId }));
+    } catch (error) {
+      invokePromise = Promise.reject(error);
+    }
+    const promise = invokePromise
+      .then((raw): ImageEntryState => {
+        const res = raw as
+          | { ok?: boolean; dataUrl?: unknown; size?: unknown; reason?: unknown }
+          | null
+          | undefined;
+        if (gen !== generation) return { status: "idle" };
+        if (res && res.ok === true && typeof res.dataUrl === "string" && res.dataUrl !== "") {
+          const sizeBytes = typeof res.size === "number" && res.size > 0
+            ? res.size
+            : estimateDataUrlBytes(res.dataUrl);
+          const next: ImageEntryState = { status: "ready", dataUrl: res.dataUrl, sizeBytes };
+          imageStates.delete(key);
+          imageStates.set(key, next);
+          imageBytesTotal += sizeBytes;
+          evictImagesIfNeeded(key);
+          return next;
+        }
+        const reason = typeof res?.reason === "string" ? res.reason : undefined;
+        const failed: ImageEntryState = { status: "error", ...(reason ? { reason } : {}) };
+        imageStates.delete(key);
+        imageStates.set(key, failed);
+        return failed;
+      })
+      .catch((): ImageEntryState => {
+        if (gen !== generation) return { status: "idle" };
+        const failed: ImageEntryState = { status: "error" };
+        imageStates.delete(key);
+        imageStates.set(key, failed);
+        return failed;
+      })
+      .then((state) => {
+        dataInFlight.delete(key);
+        if (gen === generation) notify();
+        return state;
+      });
+    dataInFlight.set(key, promise);
+    if (current?.status === "ready") imageBytesTotal -= current.sizeBytes;
+    imageStates.delete(key);
+    imageStates.set(key, { status: "loading" });
+    notify();
+    return promise;
+  }
+
+  function retryImageData(
+    agentId: string,
+    imageId: string,
+    invokeData: DataRpcInvoker | null,
+  ): Promise<ImageEntryState> {
+    return ensureImageData(agentId, imageId, invokeData, { force: true });
+  }
+
+  function reset(): void {
+    generation += 1;
+    agentSnapshots.clear();
+    listInFlight.clear();
+    imageStates.clear();
+    dataInFlight.clear();
+    imageBytesTotal = 0;
+    notify();
+  }
+
+  return {
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getAgentSnapshot,
+    getImageState,
+    getImageBytesTotal: () => imageBytesTotal,
+    loadAgentImages,
+    ensureAgentImages,
+    ensureImageData,
+    retryImageData,
+    reset,
+  };
+}
+
+export type ChatBubbleImageStore = ReturnType<typeof createChatBubbleImageStore>;
+
+const defaultImageStore = createChatBubbleImageStore();
+
+export function resetChatBubbleImageCache(): void {
+  defaultImageStore.reset();
+}
+
+export function getChatBubbleImageStore(): ChatBubbleImageStore {
+  return defaultImageStore;
+}
+
+/**
+ * Reference-counted client.rpc binder (same lifecycle pattern as
+ * createPlayAudioBinder): the latest acquired live client wins, releasing an
+ * older token never clears a newer one, and mounted bubbles re-read via
+ * useSyncExternalStore when bindings change.
+ */
+export function createChatBubbleImagesRpcBinder() {
+  let nextToken = 0;
+  let version = 0;
+  const entries: Array<{ token: number; client: { rpc?: unknown } }> = [];
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    version += 1;
+    for (const listener of [...listeners]) listener();
+  };
+  return {
+    acquire(client: { rpc?: unknown }): () => void {
+      const token = nextToken++;
+      entries.push({ token, client });
+      notify();
+      return () => {
+        const index = entries.findIndex((entry) => entry.token === token);
+        if (index !== -1) {
+          entries.splice(index, 1);
+          notify();
+        }
+      };
+    },
+    getClient(): { rpc?: unknown } | null {
+      if (entries.length === 0) return null;
+      return entries[entries.length - 1]?.client ?? null;
+    },
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getVersion(): number {
+      return version;
+    },
+  };
+}
+
+export const chatBubbleImagesRpcBinder = createChatBubbleImagesRpcBinder();
+
+function callBoundClientRpc(
+  boundClient: { rpc?: unknown },
+  contract: { name: string },
+  input: unknown,
+): Promise<unknown> {
+  const rpcFn = boundClient.rpc;
+  if (typeof rpcFn !== "function") {
+    return Promise.reject(new Error("client.rpc is unavailable"));
+  }
+  const call = rpcFn as (contractOrName: unknown, input: unknown) => unknown;
+  try {
+    const direct = call.call(boundClient, contract, input);
+    return Promise.resolve(direct).then((value) => {
+      if (value !== undefined) return value;
+      return call.call(boundClient, contract.name, input);
+    });
+  } catch {
+    return Promise.resolve(call.call(boundClient, contract.name, input));
+  }
+}
+
+/** Fallback useRpc hook; returns null instead of throwing outside plugin RPC context. */
+function useSafeContextRpc(contract: unknown): ((input: never) => Promise<unknown>) | null {
+  let fn: unknown = null;
+  try {
+    fn = useRpc(contract as never);
+  } catch {
+    fn = null;
+  }
+  const stable = useCallback(
+    (input: never) => (fn as (value: never) => Promise<unknown>)(input),
+    [fn],
+  );
+  return typeof fn === "function" ? stable : null;
+}
+
+function useBubbleImageInvokers(): {
+  invokeList: ListRpcInvoker | null;
+  invokeData: DataRpcInvoker | null;
+} {
+  useSyncExternalStore(
+    chatBubbleImagesRpcBinder.subscribe,
+    chatBubbleImagesRpcBinder.getVersion,
+    chatBubbleImagesRpcBinder.getVersion,
+  );
+  const boundClient = chatBubbleImagesRpcBinder.getClient();
+  const hookListRpc = useSafeContextRpc(chatBubbleAgentImagesRpc);
+  const hookDataRpc = useSafeContextRpc(chatBubbleImageDataRpc);
+
+  const invokeList = useMemo<ListRpcInvoker | null>(() => {
+    if (boundClient && typeof boundClient.rpc === "function") {
+      return (input) => callBoundClientRpc(boundClient, chatBubbleAgentImagesRpc, input) as Promise<{
+        entries: ChatBubbleUserImagesEntry[];
+      }>;
+    }
+    if (hookListRpc) return (input) => hookListRpc(input as never);
+    return null;
+  }, [boundClient, hookListRpc]);
+
+  const invokeData = useMemo<DataRpcInvoker | null>(() => {
+    if (boundClient && typeof boundClient.rpc === "function") {
+      return (input) => callBoundClientRpc(boundClient, chatBubbleImageDataRpc, input);
+    }
+    if (hookDataRpc) return (input) => hookDataRpc(input as never);
+    return null;
+  }, [boundClient, hookDataRpc]);
+
+  return { invokeList, invokeData };
+}
+
+export function ChatBubbleUserImages({
+  agentId,
+  messageId,
+  clientMessageId,
+  text,
+  theme,
+  compact,
+}: {
+  agentId: string;
+  messageId?: string;
+  clientMessageId?: string;
+  text: string;
+  theme: Theme;
+  compact?: boolean;
+}) {
+  const { t } = useTranslation();
+  const { invokeList, invokeData } = useBubbleImageInvokers();
+  const subscribe = useCallback(
+    (listener: () => void) => defaultImageStore.subscribe(listener),
+    [],
+  );
+  const getSnapshot = useCallback(() => defaultImageStore.getAgentSnapshot(agentId), [agentId]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!agentId) return;
+    void defaultImageStore.ensureAgentImages(
+      agentId,
+      {
+        ...(messageId !== undefined ? { messageId } : {}),
+        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+        text,
+      },
+      invokeList,
+    );
+  }, [agentId, messageId, clientMessageId, text, invokeList]);
+
+  const images = useMemo(
+    () =>
+      matchUserImages(snapshot.entries, {
+        ...(messageId !== undefined ? { messageId } : {}),
+        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+        text,
+      }),
+    [snapshot.entries, messageId, clientMessageId, text],
+  );
+
+  if (images.length === 0 || !agentId) return null;
+
+  return (
+    <View style={[styles.imagesRoot, { marginBottom: text.length > 0 ? 8 : 0 }]}>
+      <View
+        style={
+          images.length === 1
+            ? styles.singleImageWrap
+            : styles.multiImageGrid
+        }
+      >
+        {images.map((meta, index) => (
+          <ChatBubbleThumbnailItem
+            key={meta.id || `${index}`}
+            agentId={agentId}
+            meta={meta}
+            single={images.length === 1}
+            compact={compact === true}
+            theme={theme}
+            retryLabel={t("timeline.chatBubble.imageRetry")}
+            loadFailedLabel={t("timeline.chatBubble.imageLoadFailed")}
+            openLabel={t("timeline.chatBubble.openImage")}
+            onOpen={() => setViewerIndex(index)}
+            onRetry={(imageId) => {
+              void defaultImageStore.retryImageData(agentId, imageId, invokeData);
+            }}
+          />
+        ))}
+      </View>
+      {viewerIndex !== null ? (
+        <ChatBubbleImageLightbox
+          open={true}
+          agentId={agentId}
+          images={images}
+          initialIndex={viewerIndex}
+          theme={theme}
+          onClose={() => setViewerIndex(null)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+export function ChatBubbleThumbnailItem({
+  agentId,
+  meta,
+  single,
+  compact,
+  theme,
+  retryLabel,
+  loadFailedLabel,
+  openLabel,
+  onOpen,
+  onRetry,
+}: {
+  agentId: string;
+  meta: ChatBubbleImageMeta;
+  single: boolean;
+  compact: boolean;
+  theme: Theme;
+  retryLabel: string;
+  loadFailedLabel: string;
+  openLabel: string;
+  onOpen: () => void;
+  onRetry: (imageId: string) => void;
+}) {
+  const { invokeData } = useBubbleImageInvokers();
+  const getImageSnapshot = useCallback(
+    () => defaultImageStore.getImageState(agentId, meta.id),
+    [agentId, meta.id],
+  );
+  const imageState = useSyncExternalStore(
+    defaultImageStore.subscribe,
+    getImageSnapshot,
+    getImageSnapshot,
+  );
+
+  useEffect(() => {
+    if (!invokeData) return;
+    void defaultImageStore.ensureImageData(agentId, meta.id, invokeData);
+  }, [agentId, meta.id, invokeData]);
+
+  const frameStyle = single
+    ? {
+        width: compact ? 168 : 200,
+        height: compact ? 120 : 140,
+      }
+    : styles.gridThumbFrame;
+
+  if (imageState.status === "ready") {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${openLabel}: ${meta.fileName}`}
+        testID={`chat-bubble-image-thumb-${meta.id}`}
+        onPress={onOpen}
+        style={[frameStyle, styles.thumbPressable, { borderColor: theme.colors.border }]}
+      >
+        <Image
+          source={{ uri: imageState.dataUrl }}
+          resizeMode="cover"
+          style={styles.thumbImage}
+          accessibilityLabel={meta.fileName}
+        />
+      </Pressable>
+    );
+  }
+
+  return (
+    <View
+      testID={`chat-bubble-image-placeholder-${meta.id}`}
+      style={[
+        frameStyle,
+        styles.thumbPlaceholderBox,
+        {
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1 ?? theme.colors.surface2,
+        },
+      ]}
+    >
+      <Icon name="Image" size={22} color={theme.colors.foregroundMuted} />
+      {imageState.status === "error" ? (
+        <>
+          <Text
+            numberOfLines={1}
+            style={[styles.errorFileName, { color: theme.colors.foregroundMuted }]}
+          >
+            {meta.fileName}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${retryLabel} ${loadFailedLabel}`.trim()}
+            testID={`chat-bubble-image-retry-${meta.id}`}
+            onPress={() => onRetry(meta.id)}
+            style={({ pressed }: { pressed: boolean }) => [
+              styles.retryChip,
+              { backgroundColor: theme.colors.accent, opacity: pressed ? 0.7 : 1 },
+            ]}
+          >
+            <Text style={[styles.retryChipText, { color: theme.colors.accentForeground ?? "#ffffff" }]}>
+              {retryLabel}
+            </Text>
+          </Pressable>
+        </>
+      ) : null}
+    </View>
+  );
+}
+
+export function ChatBubbleImageLightbox({
+  open = true,
+  agentId,
+  images,
+  initialIndex = 0,
+  theme,
+  onClose,
+}: {
+  open?: boolean;
+  agentId: string;
+  images: ChatBubbleImageMeta[];
+  initialIndex?: number;
+  theme: Theme;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { invokeData } = useBubbleImageInvokers();
+  const windowDims = typeof useWindowDimensions === "function"
+    ? useWindowDimensions()
+    : { width: 800, height: 600 };
+  const viewportWidth = Math.max(240, windowDims?.width || 800);
+  const viewportHeight = Math.max(240, windowDims?.height || 600);
+
+  const imagesLength = Array.isArray(images) ? images.length : 0;
+  const clampIndex = useCallback(
+    (value: number) => {
+      if (imagesLength === 0) return 0;
+      if (!Number.isFinite(value)) return 0;
+      return Math.min(Math.max(Math.trunc(value), 0), imagesLength - 1);
+    },
+    [imagesLength],
+  );
+
+  const [index, setIndex] = useState(() => clampIndex(initialIndex));
+  const [zoomed, setZoomed] = useState(false);
+  const [imageError, setImageError] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setIndex(clampIndex(initialIndex));
+      setZoomed(false);
+      setImageError(false);
+    }
+  }, [open, initialIndex, clampIndex]);
+
+  const step = useCallback(
+    (delta: number) => {
+      if (imagesLength === 0) return;
+      setZoomed(false);
+      setImageError(false);
+      setIndex((current) => (current + delta + imagesLength) % imagesLength);
+    },
+    [imagesLength],
+  );
+
+  const goPrev = useCallback(() => step(-1), [step]);
+  const goNext = useCallback(() => step(1), [step]);
+
+  const currentMeta = images && images.length > 0 ? images[index] ?? images[0] : undefined;
+  const getCurrentImageSnapshot = useCallback(
+    () => currentMeta ? defaultImageStore.getImageState(agentId, currentMeta.id) : IDLE_IMAGE_STATE,
+    [agentId, currentMeta],
+  );
+  const currentImageState = useSyncExternalStore(
+    defaultImageStore.subscribe,
+    getCurrentImageSnapshot,
+    getCurrentImageSnapshot,
+  );
+
+  useEffect(() => {
+    if (!open || !currentMeta || !invokeData) return;
+    void defaultImageStore.ensureImageData(agentId, currentMeta.id, invokeData);
+  }, [open, agentId, currentMeta, invokeData]);
+
+  useEffect(() => {
+    if (!open || Platform.OS !== "web") return;
+    const g = globalThis as unknown as {
+      addEventListener?: (type: string, listener: (event: any) => void) => void;
+      removeEventListener?: (type: string, listener: (event: any) => void) => void;
+      document?: {
+        addEventListener?: (type: string, listener: (event: any) => void) => void;
+        removeEventListener?: (type: string, listener: (event: any) => void) => void;
+      };
+    } | undefined;
+    if (!g) return;
+    const docLike = g.document;
+    const target = typeof g.addEventListener === "function"
+      ? g
+      : docLike && typeof docLike.addEventListener === "function"
+        ? docLike
+        : null;
+    if (!target || typeof target.addEventListener !== "function" || typeof target.removeEventListener !== "function") {
+      return;
+    }
+    const onKeyDown = (event: { key?: string; preventDefault?: () => void }) => {
+      if (event.key === "Escape") {
+        event.preventDefault?.();
+        onClose();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault?.();
+        goPrev();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault?.();
+        goNext();
+      }
+    };
+    target.addEventListener("keydown", onKeyDown);
+    return () => {
+      target.removeEventListener?.("keydown", onKeyDown);
+    };
+  }, [open, onClose, goPrev, goNext]);
+
+  if (!open || !currentMeta || !images || images.length === 0) return null;
+
+  const closeLabel = t("timeline.chatBubble.closeImage");
+  const hasMultiple = images.length > 1;
+  const isReady = currentImageState.status === "ready" && !imageError;
+
+  return (
+    <Modal
+      visible={open}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View
+        testID="chat-bubble-lightbox-root"
+        style={[styles.lightboxRoot, { backgroundColor: "rgba(0, 0, 0, 0.88)" }]}
+      >
+        <Pressable
+          testID="chat-bubble-lightbox-backdrop"
+          accessibilityLabel={closeLabel}
+          onPress={onClose}
+          style={styles.lightboxBackdrop}
+        />
+
+        <View style={styles.lightboxStage} pointerEvents="box-none">
+          {currentImageState.status === "loading" || currentImageState.status === "idle" ? (
+            <View style={styles.lightboxPlaceholder}>
+              <Icon name="Image" size={40} color="rgba(255, 255, 255, 0.72)" />
+            </View>
+          ) : !isReady ? (
+            <View style={styles.lightboxPlaceholder}>
+              <Icon name="ImageOff" size={36} color="rgba(255, 255, 255, 0.72)" />
+              <Text style={[styles.lightboxErrorText]}>{t("timeline.chatBubble.imageLoadFailed")}</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("timeline.chatBubble.imageRetry")}
+                testID="chat-bubble-lightbox-retry"
+                onPress={() => {
+                  setImageError(false);
+                  void defaultImageStore.retryImageData(agentId, currentMeta.id, invokeData);
+                }}
+                style={[styles.lightboxRetryButton, { backgroundColor: theme.colors.accent }]}
+              >
+                <Text style={[styles.lightboxRetryText, { color: theme.colors.accentForeground }]}>
+                  {t("timeline.chatBubble.imageRetry")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : zoomed ? (
+            <ScrollView
+              style={{ width: viewportWidth, height: viewportHeight }}
+              contentContainerStyle={[
+                styles.zoomedScrollContent,
+                { width: viewportWidth * 2, height: viewportHeight * 2 },
+              ]}
+              maximumZoomScale={3}
+              minimumZoomScale={1}
+              showsHorizontalScrollIndicator={false}
+              showsVerticalScrollIndicator={false}
+            >
+              <Image
+                testID="chat-bubble-lightbox-image"
+                source={{ uri: currentImageState.dataUrl }}
+                resizeMode="contain"
+                onError={() => setImageError(true)}
+                style={{ width: viewportWidth * 2, height: viewportHeight * 2 }}
+              />
+            </ScrollView>
+          ) : (
+            <Image
+              testID="chat-bubble-lightbox-image"
+              source={{ uri: currentImageState.dataUrl }}
+              resizeMode="contain"
+              onError={() => setImageError(true)}
+              style={{ width: viewportWidth, height: viewportHeight }}
+            />
+          )}
+        </View>
+
+        <View style={styles.lightboxTopBar} pointerEvents="box-none">
+          <View style={styles.lightboxTitleWrap}>
+            <Text numberOfLines={1} style={styles.lightboxFileName}>
+              {currentMeta.fileName}
+            </Text>
+            {hasMultiple ? (
+              <Text style={styles.lightboxCounter}>{`${index + 1} / ${images.length}`}</Text>
+            ) : null}
+          </View>
+          <View style={styles.lightboxTopActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t(zoomed ? "timeline.chatBubble.zoomReset" : "timeline.chatBubble.zoomIn")}
+              testID="chat-bubble-lightbox-zoom"
+              onPress={() => setZoomed((value) => !value)}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.iconButton,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Icon name={zoomed ? "Minimize2" : "ZoomIn"} size={20} color="#ffffff" />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={closeLabel}
+              testID="chat-bubble-lightbox-close"
+              onPress={onClose}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.iconButton,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Icon name="X" size={22} color="#ffffff" />
+            </Pressable>
+          </View>
+        </View>
+
+        {hasMultiple ? (
+          <>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("timeline.chatBubble.prevImage")}
+              testID="chat-bubble-lightbox-prev"
+              onPress={goPrev}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.navButton,
+                styles.navButtonLeft,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Icon name="ChevronLeft" size={28} color="#ffffff" />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("timeline.chatBubble.nextImage")}
+              testID="chat-bubble-lightbox-next"
+              onPress={goNext}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.navButton,
+                styles.navButtonRight,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Icon name="ChevronRight" size={28} color="#ffffff" />
+            </Pressable>
+          </>
+        ) : null}
+      </View>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  imagesRoot: {
+    alignSelf: "flex-end",
+    maxWidth: "100%",
+  },
+  singleImageWrap: {
+    flexDirection: "row",
+  },
+  multiImageGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  gridThumbFrame: {
+    width: 88,
+    height: 88,
+  },
+  thumbPressable: {
+    borderRadius: 8,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  thumbImage: {
+    width: "100%",
+    height: "100%",
+  },
+  thumbPlaceholderBox: {
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+    overflow: "hidden",
+  },
+  errorFileName: {
+    fontSize: 10,
+    maxWidth: "100%",
+  },
+  retryChip: {
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  retryChipText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  lightboxRoot: {
+    flex: 1,
+  },
+  lightboxBackdrop: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  lightboxStage: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  lightboxPlaceholder: {
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 12,
+  },
+  lightboxErrorText: {
+    color: "#ffffff",
+    fontSize: 14,
+  },
+  lightboxRetryButton: {
+    backgroundColor: "rgba(255, 255, 255, 0.2)",
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  lightboxRetryText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  zoomedScrollContent: {
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  lightboxTopBar: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    paddingTop: 48,
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "rgba(0, 0, 0, 0.32)",
+    gap: 12,
+  },
+  lightboxTitleWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  lightboxFileName: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  lightboxCounter: {
+    color: "rgba(255, 255, 255, 0.75)",
+    fontSize: 12,
+  },
+  lightboxTopActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  iconButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: "rgba(0, 0, 0, 0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  navButton: {
+    position: "absolute",
+    top: "50%",
+    marginTop: -22,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "rgba(0, 0, 0, 0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  navButtonLeft: {
+    left: 14,
+  },
+  navButtonRight: {
+    right: 14,
+  },
+});

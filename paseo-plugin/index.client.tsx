@@ -13,6 +13,7 @@ import {
 import { contributeTimeline } from "./client/timeline";
 import { contributeSubagentCards } from "./client/subagent-card";
 import { contributeChatBubbles } from "./client/chat-bubble";
+import { contributeComposerUiPill } from "./client/composer-ui-pill";
 
 
 function buildContributions(client: PluginClientContext) {
@@ -27,6 +28,7 @@ function buildContributions(client: PluginClientContext) {
     guardCleanup("timeline", () => contributeTimeline(client)),
     guardCleanup("subagent cards", () => contributeSubagentCards(client)),
     guardCleanup("chat bubbles", () => contributeChatBubbles(client)),
+    guardCleanup("composer ui pill", () => contributeComposerUiPill(client, openDisplaySettings)),
     guardCleanup("timeline settings", () => contributeTimelineSettings(client)),
     guardCleanup("display settings command", () => contributeDisplaySettingsCommand(client)),
     guardCleanup("plugins screen", () => client.addScreen({

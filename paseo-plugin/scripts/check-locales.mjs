@@ -96,10 +96,10 @@ const clientEntry = join(root, "index.client.tsx");
 if (existsSync(clientEntry)) clientFiles.push(clientEntry);
 for (const file of clientFiles) {
   const source = readFileSync(file, "utf8");
-  for (const match of source.matchAll(/[mt]\(\s*"((?:timeline|streamStats|settings|plugins)\.[^"]+)"/g)) {
+  for (const match of source.matchAll(/[mt]\(\s*"((?:timeline|streamStats|settings|plugins|composer)\.[^"]+)"/g)) {
     used.add(match[1]);
   }
-  for (const match of source.matchAll(/"((?:timeline|streamStats|settings|plugins)\.[a-zA-Z.-]+)"/g)) {
+  for (const match of source.matchAll(/"((?:timeline|streamStats|settings|plugins|composer)\.[a-zA-Z.-]+)"/g)) {
     used.add(match[1]);
   }
 }

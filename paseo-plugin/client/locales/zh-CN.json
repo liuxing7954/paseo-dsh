@@ -77,7 +77,15 @@
     },
     "chatBubble": {
       "roleUser": "任务",
-      "roleAssistant": "回复"
+      "roleAssistant": "回复",
+      "openImage": "预览图片",
+      "closeImage": "关闭预览",
+      "imageLoadFailed": "图片加载失败",
+      "imageRetry": "点击重试",
+      "zoomIn": "放大",
+      "zoomReset": "适应屏幕",
+      "prevImage": "上一张",
+      "nextImage": "下一张"
     },
     "subagentPanel": {
       "title": "子代理",
@@ -290,6 +298,22 @@
       "command-failed": "dsh 命令执行失败。",
       "request-failed": "请求失败。",
       "render": "这个页面渲染失败。重新打开试试；如果反复出现，请检查 daemon 日志。"
+    }
+  },
+  "composer": {
+    "chatUi": {
+      "pillLabel": "对话 UI",
+      "pillLabelOff": "对话 UI · 关",
+      "title": "对话 UI",
+      "subtitle": "实时开关对话界面显示效果",
+      "timelineLabel": "时间线优化",
+      "timelineHint": "紧凑工具/思考行与行内详情抽屉",
+      "bubblesLabel": "聊天气泡",
+      "bubblesHint": "任务与回复气泡（含图片与 GenUI）",
+      "subagentCardsLabel": "子代理卡片",
+      "subagentCardsHint": "子代理实时任务卡片与详情面板",
+      "openDisplaySettings": "更多显示设置…",
+      "saveFailed": "保存设置失败"
     }
   }
 }

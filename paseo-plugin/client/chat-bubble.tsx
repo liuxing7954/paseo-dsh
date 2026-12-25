@@ -17,6 +17,14 @@ import {
 } from "./timeline-style";
 import { hasUiFence, segmentBubbleMessage } from "./chat-bubble-segments";
 import { captureHostBridge, GenuiBubbleBlock } from "./chat-bubble-genui";
+import {
+  ChatBubbleUserImages,
+  chatBubbleImagesRpcBinder,
+  matchUserImages,
+  resetChatBubbleImageCache,
+} from "./chat-bubble-images";
+
+export { matchUserImages, resetChatBubbleImageCache };
 
 /**
  * Experimental main-chat bubble rows: draw the main conversation's user
@@ -161,6 +169,16 @@ function ChatBubbleRowInner({
             },
           ]}
         >
+          {isUser ? (
+            <ChatBubbleUserImages
+              agentId={agentId}
+              messageId={data.messageId}
+              clientMessageId={data.clientMessageId}
+              text={data.text}
+              theme={theme}
+              compact={compact}
+            />
+          ) : null}
           {segments !== null ? (
             <View style={styles.segments}>
               {segments.map((segment, index) =>
@@ -299,6 +317,9 @@ export function contributeChatBubbles(client: PluginClientContext): () => void {
         await client.playAudio({ base64: parsed.base64, mimeType: parsed.mimeType });
       })
     : null;
+  const releaseImagesRpc = typeof client.rpc === "function"
+    ? chatBubbleImagesRpcBinder.acquire(client)
+    : null;
 
   const rendererCleanup = client.addTimelineRenderer({
     kind: CHAT_BUBBLE_RENDERER_KIND,
@@ -332,6 +353,7 @@ export function contributeChatBubbles(client: PluginClientContext): () => void {
     }
     rendererCleanup();
     if (releasePlayAudio !== null) releasePlayAudio();
+    if (releaseImagesRpc !== null) releaseImagesRpc();
   };
 }
 

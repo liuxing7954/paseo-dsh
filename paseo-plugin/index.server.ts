@@ -8,6 +8,7 @@ import { DshPlugins } from "./server/dsh-plugins";
 import { registerDshPluginsRpc } from "./server/dsh-plugins-rpc";
 import { createDshProvider } from "./server/provider";
 import { registerSubagentCards } from "./server/subagent-cards";
+import { contributeChatBubbleImages } from "./server/chat-bubble-images";
 
 /**
  * Register the DeepSeek Harness provider, provisioning the DSH profile it needs.
@@ -105,8 +106,10 @@ export default function contribute(server: PluginServerContext) {
   const disposePlugins = registerDshPluginsRpc(server, manager);
   server.registerProvider(createDshProvider());
   const disposeSubagentCards = registerSubagentCards(server);
+  const disposeChatBubbleImages = contributeChatBubbleImages(server);
 
   return () => {
+    disposeChatBubbleImages();
     disposeSubagentCards();
     disposePlugins();
   };
