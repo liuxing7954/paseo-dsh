@@ -26,7 +26,7 @@ function setupFixture(t, options = {}) {
     db = new DatabaseSync(dbPath);
     db.exec('CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, subagent_id TEXT, descriptor TEXT, child_retired INTEGER NOT NULL DEFAULT 0);');
     if (mode !== 'no-table') {
-      db.exec('CREATE TABLE timeline_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id INTEGER NOT NULL, seq_start INTEGER NOT NULL DEFAULT 0, seq_end INTEGER NOT NULL, item_type TEXT, row TEXT, retired_by INTEGER);');
+      db.exec('CREATE TABLE timeline_rows (scope_id INTEGER NOT NULL, seq_start INTEGER NOT NULL DEFAULT 0, item_type TEXT, retired_by INTEGER, client_message_id TEXT, row TEXT);');
     }
   }
 
@@ -57,11 +57,12 @@ function setupFixture(t, options = {}) {
     );
   }
 
-  function insertUserRow(scopeId, item, { envelopeExtra = {}, retiredBy = null, rawJson = null } = {}) {
+  function insertUserRow(scopeId, item, { envelopeExtra = {}, retiredBy = null, rawJson = null, clientMessageId = null, seqStart = null } = {}) {
     const rowJson = rawJson ?? JSON.stringify({ item, timestamp: '2026-12-25T00:00:00.000Z', ...envelopeExtra });
+    const nextSeq = seqStart ?? (db.prepare('SELECT COALESCE(MAX(seq_start), 0) + 1 AS next FROM timeline_rows WHERE scope_id = ?').get(scopeId).next);
     db.prepare(
-      'INSERT INTO timeline_rows (scope_id, seq_end, item_type, row, retired_by) VALUES (?, 1, ?, ?, ?)',
-    ).run(scopeId, 'user_message', rowJson, retiredBy);
+      'INSERT INTO timeline_rows (scope_id, seq_start, item_type, row, retired_by, client_message_id) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(scopeId, nextSeq, 'user_message', rowJson, retiredBy, clientMessageId);
   }
 
   // Paseo keeps uploads under $PASEO_HOME/uploads; the fixture dir doubles as the temp home so the

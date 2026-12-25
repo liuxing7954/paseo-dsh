@@ -35,6 +35,7 @@ interface DbIdentity {
 interface ParsedMessageRow {
   item: Record<string, unknown>;
   envelope: Record<string, unknown>;
+  clientMessageId?: string;
 }
 
 interface RegisteredImage {
@@ -111,6 +112,8 @@ export function contributeChatBubbleImages(
   let db: DatabaseSync | null = null;
   let dbIdentity: DbIdentity | null = null;
   let hasRetiredBy = false;
+  let hasSeqStart = false;
+  let hasClientMessageIdColumn = false;
   let statementWithRetired: StatementSync | null = null;
   let statementWithoutRetired: StatementSync | null = null;
   let disposed = false;
@@ -120,6 +123,8 @@ export function contributeChatBubbleImages(
     db = null;
     dbIdentity = null;
     hasRetiredBy = false;
+    hasSeqStart = false;
+    hasClientMessageIdColumn = false;
     statementWithRetired = null;
     statementWithoutRetired = null;
     if (current !== null) {
@@ -163,8 +168,12 @@ export function contributeChatBubbleImages(
       try {
         const columns = opened.prepare("PRAGMA table_info(timeline_rows)").all() as Array<{ name?: unknown }>;
         const nextHasRetiredBy = columns.some((column) => column.name === "retired_by");
+        const nextHasSeqStart = columns.some((column) => column.name === "seq_start");
+        const nextHasClientMessageId = columns.some((column) => column.name === "client_message_id");
         db = opened;
         hasRetiredBy = nextHasRetiredBy;
+        hasSeqStart = nextHasSeqStart;
+        hasClientMessageIdColumn = nextHasClientMessageId;
         dbIdentity = currentIdentity;
         return opened;
       } catch (error) {
@@ -188,10 +197,10 @@ export function contributeChatBubbleImages(
 
     try {
       const sql = [
-        "SELECT r.row FROM timeline_rows r JOIN timeline_scopes s ON s.id = r.scope_id",
+        `SELECT r.row, ${hasClientMessageIdColumn ? "r.client_message_id" : "NULL AS client_message_id"} FROM timeline_rows r JOIN timeline_scopes s ON s.id = r.scope_id`,
         "WHERE s.agent_id = ? AND (s.subagent_id IS NULL OR s.subagent_id = '') AND r.item_type = 'user_message'",
         ...(hasRetiredBy ? ["AND r.retired_by IS NULL"] : []),
-        "ORDER BY r.id ASC",
+        `ORDER BY ${hasSeqStart ? "r.seq_start" : "r.rowid"} ASC`,
       ].join("\n");
 
       let statement: StatementSync;
@@ -213,7 +222,10 @@ export function contributeChatBubbleImages(
         }
         if (!isRecord(parsed)) continue;
         const item = isRecord(parsed.item) ? parsed.item : parsed;
-        parsedRows.push({ item, envelope: parsed });
+        const parsedRow: ParsedMessageRow = { item, envelope: parsed };
+        const clientMessageId = optionalString(row.client_message_id);
+        if (clientMessageId !== undefined) parsedRow.clientMessageId = clientMessageId;
+        parsedRows.push(parsedRow);
       }
       return parsedRows;
     } catch (error) {
@@ -228,7 +240,7 @@ export function contributeChatBubbleImages(
     if (rows === null) return { entries: [] };
 
     const entries: ChatBubbleUserImagesEntry[] = [];
-    for (const { item, envelope } of rows) {
+    for (const { item, envelope, clientMessageId: rowClientMessageId } of rows) {
       if (!Array.isArray(item.images) || item.images.length === 0) continue;
       const images: ChatBubbleImageMeta[] = [];
       for (const rawImage of item.images) {
@@ -242,7 +254,7 @@ export function contributeChatBubbleImages(
         images,
       };
       const messageId = optionalString(item.messageId ?? envelope.message_id);
-      const clientMessageId = optionalString(item.clientMessageId ?? envelope.client_message_id);
+      const clientMessageId = optionalString(item.clientMessageId ?? envelope.client_message_id) ?? rowClientMessageId;
       if (messageId !== undefined) entry.messageId = messageId;
       if (clientMessageId !== undefined) entry.clientMessageId = clientMessageId;
       entries.push(entry);
