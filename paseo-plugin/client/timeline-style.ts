@@ -31,6 +31,7 @@ function sameStringList(left: readonly string[], right: readonly string[]): bool
 export function sameTimelineStyle(left: TimelineStyleValues, right: TimelineStyleValues): boolean {
   return left.enabled === right.enabled
     && left.subagentCards === right.subagentCards
+    && left.chatBubbles === right.chatBubbles
     && left.providerMode === right.providerMode
     && sameStringList(left.enabledProviders, right.enabledProviders)
     && left.rowMarginY === right.rowMarginY

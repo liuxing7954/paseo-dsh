@@ -76,6 +76,9 @@
       "openInSession": "Open in native session ›",
       "renderFailed": "This sub-agent card could not be rendered."
     },
+    "chatBubble": {
+      "roleAssistant": "Reply"
+    },
     "subagentPanel": {
       "title": "Sub-agents",
       "summary": "{{total}} total · {{running}} running",
@@ -151,6 +154,12 @@
     "subagentCards": {
       "label": "Rich sub-agent cards",
       "hint": "Render DSH sub-agent launches as expandable rich cards with live activity and a shortcut to the native sub-agent session. Independent of the timeline optimization switch above; turning it off restores standard or compact tool rows.",
+      "on": "On",
+      "off": "Off"
+    },
+    "chatBubbles": {
+      "label": "Main-chat assistant bubbles (experimental)",
+      "hint": "Experimental: render assistant replies in the main chat as left-aligned bubbles matching the sub-agent panel, with a copy action. User messages keep Paseo's native bubble. Independent of the timeline optimization master switch above (does not touch tool or thinking rows), so it works alongside Vividly. Turn off to restore native assistant text immediately.",
       "on": "On",
       "off": "Off"
     },

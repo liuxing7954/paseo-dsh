@@ -23,6 +23,7 @@ export const timelineStyleSettings = defineSettings({
       rowMarginY,
       enabled,
       subagentCards,
+      chatBubbles,
       providerMode,
       enabledProviders,
       ...rest
@@ -44,6 +45,8 @@ export const timelineStyleSettings = defineSettings({
     rest["enabled"] = typeof enabled === "boolean" ? enabled : true;
     // v7 adds the independent rich sub-agent card toggle, enabled by default.
     rest["subagentCards"] = typeof subagentCards === "boolean" ? subagentCards : true;
+    // Experimental main-chat assistant bubbles, enabled for this test build.
+    rest["chatBubbles"] = typeof chatBubbles === "boolean" ? chatBubbles : true;
     rest["providerMode"] = providerMode === "selected" ? "selected" : "all";
     rest["enabledProviders"] = Array.isArray(enabledProviders)
       ? enabledProviders.filter((item): item is string => typeof item === "string" && item !== "")
@@ -53,6 +56,7 @@ export const timelineStyleSettings = defineSettings({
   schema: z.object({
     enabled: z.boolean().default(true),
     subagentCards: z.boolean().default(true),
+    chatBubbles: z.boolean().default(true),
     providerMode: z.enum(["all", "selected"]).default("all"),
     enabledProviders: z.array(z.string().min(1)).default([]),
     rowMarginY: z.number().min(-16).max(24).default(-8),
@@ -91,7 +95,7 @@ export type TimelineStyleKey = keyof TimelineStyleValues;
 export type TimelineProviderMode = TimelineStyleValues["providerMode"];
 export type TimelineStyleNumericKey = Exclude<
   TimelineStyleKey,
-  "enabled" | "subagentCards" | "providerMode" | "enabledProviders"
+  "enabled" | "subagentCards" | "chatBubbles" | "providerMode" | "enabledProviders"
 >;
 
 export type LanguageValues = z.output<typeof languageSettings.schema>;
@@ -100,6 +104,7 @@ export type LanguageChoice = LanguageValues["language"];
 export const TIMELINE_STYLE_DEFAULTS: TimelineStyleValues = {
   enabled: true,
   subagentCards: true,
+  chatBubbles: true,
   providerMode: "all",
   enabledProviders: [],
   rowMarginY: -8,

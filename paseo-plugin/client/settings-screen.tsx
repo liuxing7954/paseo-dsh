@@ -53,6 +53,11 @@ const SUBAGENT_CARDS_OPTIONS = [
   { value: false, label: "settings.subagentCards.off" },
 ] as const satisfies readonly { value: boolean; label: string }[];
 
+const CHAT_BUBBLES_OPTIONS = [
+  { value: true, label: "settings.chatBubbles.on" },
+  { value: false, label: "settings.chatBubbles.off" },
+] as const satisfies readonly { value: boolean; label: string }[];
+
 const SCOPE_OPTIONS = [
   { value: "all", label: "settings.scope.all" },
   { value: "selected", label: "settings.scope.selected" },
@@ -283,6 +288,11 @@ export function TimelineSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     await persistStyle({ ...current, subagentCards });
   };
 
+  const setChatBubbles = async (chatBubbles: boolean) => {
+    if (controlsDisabled || chatBubbles === current.chatBubbles) return;
+    await persistStyle({ ...current, chatBubbles });
+  };
+
   const setProviderMode = async (providerMode: TimelineProviderMode) => {
     if (controlsDisabled || providerMode === current.providerMode) return;
     await persistStyle({ ...current, providerMode });
@@ -386,6 +396,31 @@ export function TimelineSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           })}
         </View>
         <Text style={styles.hint}>{t("settings.subagentCards.hint")}</Text>
+      </View>
+
+      <View style={styles.field}>
+        <Text style={styles.label}>{t("settings.chatBubbles.label")}</Text>
+        <View style={styles.chipRow}>
+          {CHAT_BUBBLES_OPTIONS.map((option) => {
+            const selected = current.chatBubbles === option.value;
+            return (
+              <Pressable
+                key={String(option.value)}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={t(option.label)}
+                disabled={controlsDisabled}
+                onPress={() => guardAsync("chat bubbles save", () => setChatBubbles(option.value))}
+                style={[styles.chip, selected ? styles.chipSelected : null]}
+              >
+                <Text style={[styles.chipLabel, selected ? styles.chipLabelSelected : null]}>
+                  {t(option.label)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <Text style={styles.hint}>{t("settings.chatBubbles.hint")}</Text>
       </View>
 
       <View style={[styles.field, styles.dimmed]}>
