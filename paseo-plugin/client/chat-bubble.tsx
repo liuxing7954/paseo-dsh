@@ -178,6 +178,7 @@ function ChatBubbleRowInner({
               text={data.text}
               theme={theme}
               compact={compact}
+              hostId={host?.id}
             />
           ) : null}
           {segments !== null ? (

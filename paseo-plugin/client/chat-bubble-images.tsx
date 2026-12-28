@@ -243,28 +243,36 @@ export function createChatBubbleImageStore(options?: {
     }
   }
 
-  function imageKey(agentId: string, imageId: string): string {
-    return `${agentId}\0${imageId}`;
+  function agentKey(agentId: string, hostId = ""): string {
+    return `${hostId}\0${agentId}`;
   }
 
-  function fileKey(agentId: string, attachmentId: string): string {
-    return `${agentId}\0${attachmentId}`;
+  function imageKey(agentId: string, imageId: string, hostId = ""): string {
+    return `${hostId}\0${agentId}\0${imageId}`;
   }
 
-  function getFilePreviewState(agentId: string, attachmentId: string): FilePreviewEntryState {
-    return fileStates.get(fileKey(agentId, attachmentId)) ?? IDLE_FILE_PREVIEW_STATE;
+  function fileKey(agentId: string, attachmentId: string, hostId = ""): string {
+    return `${hostId}\0${agentId}\0${attachmentId}`;
   }
 
-  function getAgentSnapshot(agentId: string): AgentSnapshot {
-    return agentSnapshots.get(agentId) ?? INITIAL_AGENT_SNAPSHOT;
+  function getFilePreviewState(
+    agentId: string,
+    attachmentId: string,
+    hostId = "",
+  ): FilePreviewEntryState {
+    return fileStates.get(fileKey(agentId, attachmentId, hostId)) ?? IDLE_FILE_PREVIEW_STATE;
   }
 
-  function getImageState(agentId: string, imageId: string): ImageEntryState {
-    return imageStates.get(imageKey(agentId, imageId)) ?? IDLE_IMAGE_STATE;
+  function getAgentSnapshot(agentId: string, hostId = ""): AgentSnapshot {
+    return agentSnapshots.get(agentKey(agentId, hostId)) ?? INITIAL_AGENT_SNAPSHOT;
   }
 
-  function setAgentSnapshot(agentId: string, next: AgentSnapshot): void {
-    agentSnapshots.set(agentId, next);
+  function getImageState(agentId: string, imageId: string, hostId = ""): ImageEntryState {
+    return imageStates.get(imageKey(agentId, imageId, hostId)) ?? IDLE_IMAGE_STATE;
+  }
+
+  function setAgentSnapshot(agentId: string, next: AgentSnapshot, hostId = ""): void {
+    agentSnapshots.set(agentKey(agentId, hostId), next);
   }
 
   function evictImagesIfNeeded(protectKey: string): void {
@@ -285,10 +293,12 @@ export function createChatBubbleImageStore(options?: {
   function loadAgentImages(
     agentId: string,
     invokeList: ListRpcInvoker,
+    hostId = "",
   ): Promise<ChatBubbleUserImagesEntry[]> {
-    const existingFlight = listInFlight.get(agentId);
+    const key = agentKey(agentId, hostId);
+    const existingFlight = listInFlight.get(key);
     if (existingFlight) return existingFlight;
-    const prev = agentSnapshots.get(agentId) ?? INITIAL_AGENT_SNAPSHOT;
+    const prev = agentSnapshots.get(key) ?? INITIAL_AGENT_SNAPSHOT;
     const gen = generation;
     let invokePromise: Promise<unknown>;
     try {
@@ -301,7 +311,7 @@ export function createChatBubbleImageStore(options?: {
         if (gen !== generation) return prev.entries;
         const rawEntries = (result as { entries?: unknown } | null | undefined)?.entries;
         const entries = Array.isArray(rawEntries) ? (rawEntries as ChatBubbleUserImagesEntry[]) : [];
-        setAgentSnapshot(agentId, { entries, loading: false, lastFetchedAt: now() });
+        setAgentSnapshot(agentId, { entries, loading: false, lastFetchedAt: now() }, hostId);
         return entries;
       })
       .catch(() => {
@@ -310,17 +320,17 @@ export function createChatBubbleImageStore(options?: {
           entries: prev.entries,
           loading: false,
           lastFetchedAt: prev.lastFetchedAt,
-        });
+        }, hostId);
         return prev.entries;
       })
       .then((entries) => {
-        listInFlight.delete(agentId);
+        listInFlight.delete(key);
         if (gen === generation) notify();
         return entries;
       });
     // Register in-flight BEFORE notifying so synchronous re-render effects dedup.
-    listInFlight.set(agentId, promise);
-    setAgentSnapshot(agentId, { ...prev, loading: true });
+    listInFlight.set(key, promise);
+    setAgentSnapshot(agentId, { ...prev, loading: true }, hostId);
     notify();
     return promise;
   }
@@ -329,12 +339,14 @@ export function createChatBubbleImageStore(options?: {
     agentId: string,
     target: BubbleImageTarget,
     invokeList: ListRpcInvoker | null,
+    hostId = "",
   ): Promise<ChatBubbleUserImagesEntry[]> {
     if (!agentId || invokeList === null) return Promise.resolve(EMPTY_ENTRIES);
-    const existingFlight = listInFlight.get(agentId);
+    const key = agentKey(agentId, hostId);
+    const existingFlight = listInFlight.get(key);
     if (existingFlight) return existingFlight;
-    const state = agentSnapshots.get(agentId);
-    if (!state) return loadAgentImages(agentId, invokeList);
+    const state = agentSnapshots.get(key);
+    if (!state) return loadAgentImages(agentId, invokeList, hostId);
 
     const missingMessageId = nonEmpty(target.messageId)
       && !state.entries.some((entry) => entry.messageId === target.messageId);
@@ -344,7 +356,7 @@ export function createChatBubbleImageStore(options?: {
       (missingMessageId || missingClientMessageId)
       && now() - state.lastFetchedAt >= refreshIntervalMs
     ) {
-      return loadAgentImages(agentId, invokeList);
+      return loadAgentImages(agentId, invokeList, hostId);
     }
     return Promise.resolve(state.entries);
   }
@@ -354,10 +366,11 @@ export function createChatBubbleImageStore(options?: {
     imageId: string,
     invokeData: DataRpcInvoker | null,
     opts?: { force?: boolean },
+    hostId = "",
   ): Promise<ImageEntryState> {
-    const key = imageKey(agentId, imageId);
+    const key = imageKey(agentId, imageId, hostId);
     const force = opts?.force === true;
-    if (!agentId || !imageId || invokeData === null) return Promise.resolve(getImageState(agentId, imageId));
+    if (!agentId || !imageId || invokeData === null) return Promise.resolve(getImageState(agentId, imageId, hostId));
 
     const existingFlight = dataInFlight.get(key);
     if (existingFlight) return existingFlight;
@@ -426,8 +439,9 @@ export function createChatBubbleImageStore(options?: {
     agentId: string,
     imageId: string,
     invokeData: DataRpcInvoker | null,
+    hostId = "",
   ): Promise<ImageEntryState> {
-    return ensureImageData(agentId, imageId, invokeData, { force: true });
+    return ensureImageData(agentId, imageId, invokeData, { force: true }, hostId);
   }
 
   function trimFileCache(protectKey: string): void {
@@ -443,11 +457,12 @@ export function createChatBubbleImageStore(options?: {
     attachmentId: string,
     invokeFile: FilePreviewRpcInvoker | null,
     opts?: { force?: boolean },
+    hostId = "",
   ): Promise<FilePreviewEntryState> {
-    const key = fileKey(agentId, attachmentId);
+    const key = fileKey(agentId, attachmentId, hostId);
     const force = opts?.force === true;
     if (!agentId || !attachmentId || invokeFile === null) {
-      return Promise.resolve(getFilePreviewState(agentId, attachmentId));
+      return Promise.resolve(getFilePreviewState(agentId, attachmentId, hostId));
     }
 
     const existingFlight = fileInFlight.get(key);
@@ -534,8 +549,9 @@ export function createChatBubbleImageStore(options?: {
     agentId: string,
     attachmentId: string,
     invokeFile: FilePreviewRpcInvoker | null,
+    hostId = "",
   ): Promise<FilePreviewEntryState> {
-    return ensureFilePreview(agentId, attachmentId, invokeFile, { force: true });
+    return ensureFilePreview(agentId, attachmentId, invokeFile, { force: true }, hostId);
   }
 
   function reset(): void {
@@ -681,28 +697,28 @@ function useBubbleImageInvokers(): {
   const hookFileRpc = useSafeContextRpc(chatBubbleFilePreviewRpc);
 
   const invokeList = useMemo<ListRpcInvoker | null>(() => {
+    if (hookListRpc) return (input) => hookListRpc(input as never);
     if (boundClient && typeof boundClient.rpc === "function") {
       return (input) => callBoundClientRpc(boundClient, chatBubbleAgentImagesRpc, input) as Promise<{
         entries: ChatBubbleUserImagesEntry[];
       }>;
     }
-    if (hookListRpc) return (input) => hookListRpc(input as never);
     return null;
   }, [boundClient, hookListRpc]);
 
   const invokeData = useMemo<DataRpcInvoker | null>(() => {
+    if (hookDataRpc) return (input) => hookDataRpc(input as never);
     if (boundClient && typeof boundClient.rpc === "function") {
       return (input) => callBoundClientRpc(boundClient, chatBubbleImageDataRpc, input);
     }
-    if (hookDataRpc) return (input) => hookDataRpc(input as never);
     return null;
   }, [boundClient, hookDataRpc]);
 
   const invokeFile = useMemo<FilePreviewRpcInvoker | null>(() => {
+    if (hookFileRpc) return (input) => hookFileRpc(input as never);
     if (boundClient && typeof boundClient.rpc === "function") {
       return (input) => callBoundClientRpc(boundClient, chatBubbleFilePreviewRpc, input);
     }
-    if (hookFileRpc) return (input) => hookFileRpc(input as never);
     return null;
   }, [boundClient, hookFileRpc]);
 
@@ -716,6 +732,7 @@ export function ChatBubbleUserImages({
   text,
   theme,
   compact,
+  hostId,
 }: {
   agentId: string;
   messageId?: string;
@@ -723,6 +740,7 @@ export function ChatBubbleUserImages({
   text: string;
   theme: Theme;
   compact?: boolean;
+  hostId?: string;
 }) {
   void compact;
   const { t } = useTranslation();
@@ -731,7 +749,7 @@ export function ChatBubbleUserImages({
     (listener: () => void) => defaultImageStore.subscribe(listener),
     [],
   );
-  const getSnapshot = useCallback(() => defaultImageStore.getAgentSnapshot(agentId), [agentId]);
+  const getSnapshot = useCallback(() => defaultImageStore.getAgentSnapshot(agentId, hostId), [agentId, hostId]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [openAttachment, setOpenAttachment] = useState<ChatBubbleAttachmentMeta | null>(null);
@@ -747,8 +765,9 @@ export function ChatBubbleUserImages({
         text,
       },
       invokeList,
+      hostId,
     );
-  }, [agentId, messageId, clientMessageId, text, invokeList]);
+  }, [agentId, messageId, clientMessageId, text, invokeList, hostId]);
 
   const media = useMemo(
     () =>
@@ -778,8 +797,9 @@ export function ChatBubbleUserImages({
         openLabel={t("timeline.chatBubble.openImage")}
         onOpen={() => setViewerIndex(index)}
         onRetry={(imageId) => {
-          void defaultImageStore.retryImageData(agentId, imageId, invokeData);
+          void defaultImageStore.retryImageData(agentId, imageId, invokeData, hostId);
         }}
+        hostId={hostId}
       />
     )),
     ...attachments.map((meta, index) => (
@@ -812,6 +832,7 @@ export function ChatBubbleUserImages({
             onToggle={() => setExpanded((value) => !value)}
             theme={theme}
             invokeData={invokeData}
+            hostId={hostId}
           />
           {expanded ? (
             <View
@@ -831,6 +852,7 @@ export function ChatBubbleUserImages({
           initialIndex={viewerIndex}
           theme={theme}
           onClose={() => setViewerIndex(null)}
+          hostId={hostId}
         />
       ) : null}
       {openAttachment !== null ? (
@@ -840,6 +862,7 @@ export function ChatBubbleUserImages({
           attachment={openAttachment}
           theme={theme}
           onClose={() => setOpenAttachment(null)}
+          hostId={hostId}
         />
       ) : null}
     </View>
@@ -855,15 +878,17 @@ export function ChatBubbleStackImageThumb({
   imageId,
   theme,
   invokeData,
+  hostId,
 }: {
   agentId: string;
   imageId: string;
   theme: Theme;
   invokeData: DataRpcInvoker | null;
+  hostId?: string;
 }) {
   const getImageSnapshot = useCallback(
-    () => defaultImageStore.getImageState(agentId, imageId),
-    [agentId, imageId],
+    () => defaultImageStore.getImageState(agentId, imageId, hostId),
+    [agentId, imageId, hostId],
   );
   const imageState = useSyncExternalStore(
     defaultImageStore.subscribe,
@@ -873,8 +898,8 @@ export function ChatBubbleStackImageThumb({
 
   useEffect(() => {
     if (!invokeData || !imageId) return;
-    void defaultImageStore.ensureImageData(agentId, imageId, invokeData);
-  }, [agentId, imageId, invokeData]);
+    void defaultImageStore.ensureImageData(agentId, imageId, invokeData, undefined, hostId);
+  }, [agentId, imageId, invokeData, hostId]);
 
   if (imageState.status === "ready") {
     return (
@@ -896,6 +921,7 @@ export function ChatBubbleMediaSummaryChip({
   onToggle,
   theme,
   invokeData,
+  hostId,
 }: {
   agentId: string;
   images: ChatBubbleImageMeta[];
@@ -904,6 +930,7 @@ export function ChatBubbleMediaSummaryChip({
   onToggle: () => void;
   theme: Theme;
   invokeData: DataRpcInvoker | null;
+  hostId?: string;
 }) {
   const { t } = useTranslation();
   const totalCount = images.length + attachments.length;
@@ -963,6 +990,7 @@ export function ChatBubbleMediaSummaryChip({
                 imageId={item.meta.id}
                 theme={theme}
                 invokeData={invokeData}
+                hostId={hostId}
               />
             ) : (
               <Icon name={pickAttachmentIcon(item.meta)} size={12} color={theme.colors.foregroundMuted} />
@@ -992,6 +1020,7 @@ export function ChatBubbleThumbnailItem({
   openLabel,
   onOpen,
   onRetry,
+  hostId,
 }: {
   agentId: string;
   meta: ChatBubbleImageMeta;
@@ -1003,11 +1032,12 @@ export function ChatBubbleThumbnailItem({
   openLabel: string;
   onOpen: () => void;
   onRetry: (imageId: string) => void;
+  hostId?: string;
 }) {
   const { invokeData } = useBubbleImageInvokers();
   const getImageSnapshot = useCallback(
-    () => defaultImageStore.getImageState(agentId, meta.id),
-    [agentId, meta.id],
+    () => defaultImageStore.getImageState(agentId, meta.id, hostId),
+    [agentId, meta.id, hostId],
   );
   const imageState = useSyncExternalStore(
     defaultImageStore.subscribe,
@@ -1017,8 +1047,8 @@ export function ChatBubbleThumbnailItem({
 
   useEffect(() => {
     if (!invokeData) return;
-    void defaultImageStore.ensureImageData(agentId, meta.id, invokeData);
-  }, [agentId, meta.id, invokeData]);
+    void defaultImageStore.ensureImageData(agentId, meta.id, invokeData, undefined, hostId);
+  }, [agentId, meta.id, invokeData, hostId]);
 
   const extLabel = extractExtensionLabel(meta.fileName, meta.mimeType);
   const isError = imageState.status === "error";
@@ -1137,19 +1167,21 @@ export function ChatBubbleFilePreviewModal({
   attachment,
   theme,
   onClose,
+  hostId,
 }: {
   open?: boolean;
   agentId: string;
   attachment: ChatBubbleAttachmentMeta | null;
   theme: Theme;
   onClose: () => void;
+  hostId?: string;
 }) {
   const { t } = useTranslation();
   const { invokeFile } = useBubbleImageInvokers();
   const attachmentId = attachment?.id ?? "";
   const getPreviewSnapshot = useCallback(
-    () => (attachmentId ? defaultImageStore.getFilePreviewState(agentId, attachmentId) : IDLE_FILE_PREVIEW_STATE),
-    [agentId, attachmentId],
+    () => (attachmentId ? defaultImageStore.getFilePreviewState(agentId, attachmentId, hostId) : IDLE_FILE_PREVIEW_STATE),
+    [agentId, attachmentId, hostId],
   );
   const previewState = useSyncExternalStore(
     defaultImageStore.subscribe,
@@ -1164,8 +1196,8 @@ export function ChatBubbleFilePreviewModal({
 
   useEffect(() => {
     if (!open || !agentId || !attachmentId) return;
-    void defaultImageStore.ensureFilePreview(agentId, attachmentId, invokeFile);
-  }, [open, agentId, attachmentId, invokeFile]);
+    void defaultImageStore.ensureFilePreview(agentId, attachmentId, invokeFile, undefined, hostId);
+  }, [open, agentId, attachmentId, invokeFile, hostId]);
 
   if (!open || !attachment) return null;
 
@@ -1287,7 +1319,7 @@ export function ChatBubbleFilePreviewModal({
                   accessibilityLabel={t("timeline.chatBubble.imageRetry")}
                   testID="chat-bubble-file-preview-retry"
                   onPress={() => {
-                    void defaultImageStore.retryFilePreview(agentId, attachment.id, invokeFile);
+                    void defaultImageStore.retryFilePreview(agentId, attachment.id, invokeFile, hostId);
                   }}
                   style={({ pressed }: { pressed: boolean }) => [
                     styles.fileModalRetryBtn,
@@ -1458,6 +1490,7 @@ export function ChatBubbleImageLightbox({
   initialIndex = 0,
   theme,
   onClose,
+  hostId,
 }: {
   open?: boolean;
   agentId: string;
@@ -1465,6 +1498,7 @@ export function ChatBubbleImageLightbox({
   initialIndex?: number;
   theme: Theme;
   onClose: () => void;
+  hostId?: string;
 }) {
   const { t } = useTranslation();
   const { invokeData } = useBubbleImageInvokers();
@@ -1533,8 +1567,8 @@ export function ChatBubbleImageLightbox({
 
   const currentMeta = images && images.length > 0 ? images[index] ?? images[0] : undefined;
   const getCurrentImageSnapshot = useCallback(
-    () => currentMeta ? defaultImageStore.getImageState(agentId, currentMeta.id) : IDLE_IMAGE_STATE,
-    [agentId, currentMeta],
+    () => currentMeta ? defaultImageStore.getImageState(agentId, currentMeta.id, hostId) : IDLE_IMAGE_STATE,
+    [agentId, currentMeta, hostId],
   );
   const currentImageState = useSyncExternalStore(
     defaultImageStore.subscribe,
@@ -1544,8 +1578,8 @@ export function ChatBubbleImageLightbox({
 
   useEffect(() => {
     if (!open || !currentMeta || !invokeData) return;
-    void defaultImageStore.ensureImageData(agentId, currentMeta.id, invokeData);
-  }, [open, agentId, currentMeta, invokeData]);
+    void defaultImageStore.ensureImageData(agentId, currentMeta.id, invokeData, undefined, hostId);
+  }, [open, agentId, currentMeta, invokeData, hostId]);
 
   useEffect(() => {
     if (!open || Platform.OS !== "web") return;
@@ -1746,7 +1780,7 @@ export function ChatBubbleImageLightbox({
                 testID="chat-bubble-lightbox-retry"
                 onPress={() => {
                   setImageError(false);
-                  void defaultImageStore.retryImageData(agentId, currentMeta.id, invokeData);
+                  void defaultImageStore.retryImageData(agentId, currentMeta.id, invokeData, hostId);
                 }}
                 style={[styles.lightboxRetryButton, { backgroundColor: theme.colors.accent }]}
               >
