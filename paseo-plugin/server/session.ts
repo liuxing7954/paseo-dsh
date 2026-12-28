@@ -224,6 +224,8 @@ export class DshSession {
   #turnSeq = 0;
   /** Suffix for a card id that a sibling session or a retry already took. */
   #cardSeq = 0;
+  /** Every card id emitted during this session, so a settled id is never reused. */
+  #issuedPermissionIds = new Set<string>();
   #replaySeq = 0;
   /**
    * Live text accumulated from DSH's transient assistant-stream frames. The
@@ -627,6 +629,12 @@ export class DshSession {
       for (const item of builder.consume({ type: event.type, seq, data })) {
         this.#options.emit({ type: "timeline.item", sessionId: this.id, item });
       }
+    }
+    // Replaying a stored log happens into a fresh runtime with no live in-flight
+    // tools; settle any unclosed tool call (such as an aborted ask_user_question)
+    // so it never reappears as still running.
+    for (const item of builder.finishPending("canceled")) {
+      this.#options.emit({ type: "timeline.item", sessionId: this.id, item });
     }
   }
 
@@ -2037,14 +2045,20 @@ export class DshSession {
       permission = { ...permission, id: `${child.id}:${permission.id}`,
         description: [child.title ?? "Subagent", permission.description].filter(Boolean).join(": ") };
     }
-    // Pending cards are keyed by id, so a duplicate would replace the earlier
-    // promise: that approval would never be answered and DSH would wait for its
-    // own timeout. Sibling sessions can raise the same tool call id, and an
-    // approval without a call id falls back to a shared literal.
-    if (this.#pendingPermissions.has(permission.id)) {
-      permission = { ...permission, id: `${permission.id}:${this.#cardSeq}` };
+    // Card ids must stay unique for the entire session lifetime, not just while
+    // pending: if an earlier card was cancelled while a client was offline, a
+    // subsequent prompt with the same fallback/call id must get a fresh id so a
+    // late response for the old card can never settle the newer one.
+    if (this.#issuedPermissionIds.has(permission.id)) {
+      let candidate = `${permission.id}:${this.#cardSeq}`;
       this.#cardSeq += 1;
+      while (this.#issuedPermissionIds.has(candidate)) {
+        candidate = `${permission.id}:${this.#cardSeq}`;
+        this.#cardSeq += 1;
+      }
+      permission = { ...permission, id: candidate };
     }
+    this.#issuedPermissionIds.add(permission.id);
     // Paseo currently ignores child permission events. Promote cards to the
     // root, retaining their native owner for responses and cancellation.
     return new Promise<ProviderPermissionResponse>((resolve) => {

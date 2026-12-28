@@ -240,12 +240,18 @@ export class TimelineBuilder {
     });
   }
 
-  /** End a display's spinner on cancellation or a disconnected runtime. */
+  /** End running tool spinners on cancellation, replay, or a disconnected runtime. */
   finishPending(status: "completed" | "failed" | "canceled"): ProviderTimelineItem[] {
     const out: ProviderTimelineItem[] = [];
     for (const item of this.#items.values()) {
-      if (item.type === "tool_call" && this.#delegations.has(item.callId) && item.status === "running") {
-        out.push(...this.#put({ ...item, status }));
+      if (item.type === "tool_call" && item.status === "running") {
+        out.push(
+          ...this.#put(
+            status === "failed"
+              ? { ...item, status, error: item.error ?? { message: "tool failed" } }
+              : { ...item, status, error: null },
+          ),
+        );
       }
     }
     return out;
@@ -364,12 +370,19 @@ export class TimelineBuilder {
 
   #turnEnd(data: Record<string, unknown>): ProviderTimelineItem[] {
     const reason = isRecord(data.reason) ? data.reason : undefined;
-    if (reason?.kind !== "error" && reason?.kind !== "failed") return [];
-    const error = isRecord(reason.error) ? reason.error : undefined;
+    const kind = typeof data.reason === "string" ? data.reason : reason?.kind;
+    if (kind === "aborted" || kind === "canceled" || kind === "cancelled") {
+      return this.finishPending("canceled");
+    }
+    if (kind !== "error" && kind !== "failed") return [];
+    const error = isRecord(reason?.error) ? reason.error : undefined;
     const message =
       (error === undefined ? undefined : stringField(error, "message")) ?? "The turn failed.";
     const turn = typeof data.turn === "number" ? data.turn : 0;
-    return this.#put({ type: "error", id: `error:${turn}`, message });
+    return [
+      ...this.finishPending("failed"),
+      ...this.#put({ type: "error", id: `error:${turn}`, message }),
+    ];
   }
 
   #emitToolCall(

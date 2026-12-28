@@ -9,10 +9,11 @@ const { performance } = require('node:perf_hooks');
 const { createDshProvider } = require('../server/provider.ts');
 const { ProviderEventSchema, PROVIDER_CAPABILITIES } = require('@getpaseo/plugin/server/provider');
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-children-')));
   const log = path.join(dir, 'rpc.jsonl');
   const cli = path.join(dir, 'fixture.cjs');
+  const historyEvents = JSON.stringify(options.historyEvents ?? []);
   fs.writeFileSync(cli, `
 const fs=require('node:fs');
 const send=f=>process.stdout.write(JSON.stringify(f)+'\\n');
@@ -48,6 +49,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  let result={};
  if(r.method==='paseo/config/set')result={provider:'fixture',model:'fixture',reasoningEffort:null};
  if(r.method==='paseo/catalog')result={providers:[{id:'fixture',name:'Fixture'}],models:[{provider:'fixture',id:'fixture',name:'Fixture'}],defaultProvider:'fixture',defaultModel:'fixture'};
+ if(r.method==='paseo/history')result={available:true,events:${historyEvents}};
  if(r.method==='session/prompt'){
   const sid=r.params.sessionId;
   const text=r.params.contentBlocks?.[0]?.text??'';
@@ -82,6 +84,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
    notify('session.status',{sessionId:root,status:'idle'});
   }
   if(text==='questions')for(const id of ['a','b'])send({jsonrpc:'2.0',id:'question-'+id,method:'paseo/question',params:{...meta(id),requestId:'q-'+id,callId:'same-call',questions:[{id:'target',header:'Target',question:'Choose',options:[{label:'A'},{label:'B'}]}]}});
+  if(text==='question-a-retry')send({jsonrpc:'2.0',id:'question-a-2',method:'paseo/question',params:{...meta('a'),requestId:'q-a-2',callId:'same-call',questions:[{id:'target',header:'Target',question:'Choose again',options:[{label:'A'},{label:'B'}]}]}});
   if(text==='cancel-question')notify('paseo/request/cancel',{requestId:'q-a'});
   if(text==='approval')send({jsonrpc:'2.0',id:'approval',method:'paseo/approval',params:{sessionId:root,requestId:'approval',callId:'shell',toolName:'pwsh',reason:'Fixture approval'}});
  }
@@ -103,7 +106,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   const send = input => connection.send(input);
   t.after(async () => { await connection.close();
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); });
-  await send({ type: 'session.open', requestId: 'open', sessionId: 'paseo-root', history: 'skip',
+  await send({ type: 'session.open', requestId: 'open', sessionId: 'paseo-root', history: options.history ?? 'skip',
     persistence: { version: 1, data: { sessionId: 'native-root' } },
     config: { cwd: dir, env: { TEST_RPC_LOG: log }, persist: true, settings: {} } });
   async function until(predicate) { const deadline = performance.now() + 3000; while (performance.now() < deadline) { const hit = events.find(predicate); if (hit) return hit; await new Promise(r => setTimeout(r, 10)); } throw new Error('missing event'); }
@@ -376,4 +379,70 @@ test('successive root turns keep distinct IDs within a millisecond and after clo
   } finally {
     Date.now = realNow;
   }
+});
+
+test('cancelled child question retires its card ID so a late reply cannot settle a later prompt with the same callId', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  await f.prompt('children');
+  await f.until(e => e.sessionId === 'b' && e.type === 'session.opened');
+  await f.prompt('questions');
+  const firstA = await f.until(e => e.type === 'session.permission' && e.request.id === 'a:same-call');
+  const firstB = await f.until(e => e.type === 'session.permission' && e.request.id === 'b:same-call');
+
+  // Host cancels A while a mobile client could be offline; B stays open.
+  await f.prompt('cancel-question');
+  await f.until(e => e.type === 'session.permission_resolved' && e.permissionId === firstA.request.id);
+  assert(!f.events.some(e => e.type === 'session.permission_resolved' && e.permissionId === firstB.request.id));
+
+  // Child A later raises a new question reusing the same callId.
+  await f.prompt('question-a-retry');
+  const secondA = await f.until(
+    e => e.type === 'session.permission' && e.request.id.startsWith('a:same-call:') && e.request.id !== firstA.request.id,
+  );
+  assert.notEqual(secondA.request.id, firstA.request.id);
+
+  // Offline phone reconnects and sends a stale response for the cancelled card.
+  await f.send({
+    type: 'session.permission',
+    sessionId: 'paseo-root',
+    permissionId: firstA.request.id,
+    response: { behavior: 'allow', updatedInput: { answers: { Target: 'A' } } },
+  });
+  await new Promise(r => setTimeout(r, 30));
+
+  // Stale response must be ignored: no duplicate resolution, and secondA stays pending.
+  assert.equal(f.events.filter(e => e.type === 'session.permission_resolved' && e.permissionId === firstA.request.id).length, 1);
+  assert(!f.events.some(e => e.type === 'session.permission_resolved' && e.permissionId === secondA.request.id));
+  assert(!f.frames().some(frame => frame.id === 'question-a-2' && frame.result));
+
+  // Answering the newer card still delivers cleanly without affecting sibling B.
+  await f.send({
+    type: 'session.permission',
+    sessionId: 'paseo-root',
+    permissionId: secondA.request.id,
+    response: { behavior: 'allow', updatedInput: { answers: { Target: 'B' } } },
+  });
+  await f.until(e => e.type === 'session.permission_resolved' && e.permissionId === secondA.request.id);
+  await new Promise(r => setTimeout(r, 30));
+  assert.deepEqual(f.frames().find(frame => frame.id === 'question-a-2' && frame.result)?.result.answers[0].selected, ['B']);
+  assert(!f.events.some(e => e.type === 'session.permission_resolved' && e.permissionId === firstB.request.id));
+  assert.deepEqual(f.invalid, []);
+});
+
+test('replaying history settles unclosed ask_user_question rows as canceled without resurrecting actionable cards', { timeout: 10000 }, async t => {
+  const f = await fixture(t, {
+    history: 'replay',
+    historyEvents: [
+      { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'ask me' }] } },
+      { type: 'tool/call', seq: 2, data: { callId: 'aborted-q', name: 'ask_user_question', arguments: JSON.stringify({ questions: [{ question: 'Pick one?' }] }) } },
+      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { type: 'tool/call', seq: 4, data: { callId: 'crashed-q', name: 'ask_user_question', arguments: JSON.stringify({ questions: [{ question: 'Pick two?' }] }) } },
+    ],
+  });
+  await f.until(e => e.type === 'session.ready');
+  assert.equal(f.events.filter(e => e.type === 'session.permission').length, 0);
+  const latestById = id => [...f.events].reverse().find(e => e.type === 'timeline.item' && e.item.id === id)?.item;
+  assert.equal(latestById('tool:aborted-q')?.status, 'canceled');
+  assert.equal(latestById('tool:crashed-q')?.status, 'canceled');
+  assert.deepEqual(f.invalid, []);
 });
