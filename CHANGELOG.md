@@ -4,6 +4,49 @@
 
 [中文 README](README.md) · [English README](README.en.md)
 
+## v0.2.32（2026-12-30）
+
+本版包含 PR #35 的 DSH 0.4 兼容性修复与插件管理兼容加固，覆盖 **0.2.x / 0.3.x / 0.4.x** 三条支持线。
+
+### DSH 0.4 兼容与向下兼容（0.2.x / 0.3.x / 0.4.x）
+
+- **对话回退（`rewind()`）**：优先使用 `sessionData.create` + `agents.createFromData(..., { mode: 'create', ... })` 创建回退后的会话数据；在缺少该 API 的旧运行时（0.2.x）上自动回退至 `agents.create`。
+- **子代理 `prompt()` 回执校验**：校验 `receipt.messageId` 并返回明确的 `disposition`，不再静默吞掉无效或缺失回执。
+
+### 插件版本兼容与锁互操作
+
+- **`allow-version` 拒绝解析与双语指引**：解析 DSH 0.3/0.4 安装/更新因版本兼容被拒时的 `allow-version` 输出，在界面中展示中英双语本地化指引。
+- **依赖声明预览（`inspectSpec`）**：展示包声明的 `engines.dsh` 与 `@deepseek-ai/dsh*` peer 依赖要求，安装前即可识别潜在不兼容。
+- **启用前兼容预检（`setEnabled`）**：启用已安装插件时，按 DSH 0.4 规则与 `<profile>/compatibility.json` 中的精确豁免项执行零依赖、无 ES6 `class` 的 SemVer 兼容预检。
+- **原子锁与活进程守卫**：`package.json.lock` 对齐 `.takeover-<sha256>` 原子接管协议，并尊重 `.plugin-manager/run.json` 活进程守卫，避免并发修改损坏 manifest 或误删活跃锁。
+
+### 诊断工具
+
+- **`paseo-dsh doctor` 支持 0.4.x**：将 `0.4.x` 纳入已验证支持线，并使用自然英文列举格式（`0.2.x, 0.3.x, and 0.4.x`）；对未验证版本线（如 `0.5.x`）继续告警。
+
+### English Summary
+
+> Copy from here into the GitHub Release for `v0.2.32`.
+
+## paseo-dsh v0.2.32 (2026-12-30)
+
+This release ships PR #35, restoring DSH 0.4 compatibility and hardening plugin management across **0.2.x, 0.3.x, and 0.4.x**.
+
+### DSH 0.4 & Backward Compatibility (0.2.x / 0.3.x / 0.4.x)
+- **`rewind()`**: uses `sessionData.create` + `agents.createFromData(..., { mode: 'create', ... })` when available, and automatically falls back to `agents.create` on older runtimes (0.2.x).
+- **Sub-agent `prompt()` receipts**: validates `receipt.messageId` and returns an explicit `disposition`.
+
+### Plugin Compatibility & Lock Interoperability
+- **`allow-version` rejection guidance**: parses DSH 0.3/0.4 `allow-version` install/update rejections and displays localized bilingual guidance.
+- **`inspectSpec` requirement preview**: surfaces declared `engines.dsh` and `@deepseek-ai/dsh*` peer requirements before installing.
+- **`setEnabled` compatibility pre-check**: checks installed bundles against DSH 0.4 rules and exact exemptions in `<profile>/compatibility.json` using a zero-dependency, class-free SemVer evaluator.
+- **Lock takeover & live-process guard**: aligns `package.json.lock` with the `.takeover-<sha256>` atomic takeover protocol and honors `.plugin-manager/run.json` live-process guards.
+
+### Diagnostics
+- **`paseo-dsh doctor`**: adds `0.4.x` to the verified lines with natural English list formatting (`0.2.x, 0.3.x, and 0.4.x`), while continuing to warn on unverified lines (such as `0.5.x`).
+
+---
+
 ## v0.2.31（2026-12-28）
 
 本版包含自 v0.2.30 以来全部 **16 个提交**的用户可见变化：子代理实时富卡片与独立详情面板、实验性主对话气泡与 GenUI 原生渲染、紧凑附件徽章与全屏图片灯箱、composer「对话 UI」快捷开关，以及移动端 Hermes 兼容性与权限/中断状态收口修复。

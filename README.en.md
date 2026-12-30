@@ -144,12 +144,11 @@ not fake success to finish the flow.
 
 </details>
 
-## Latest release (v0.2.31)
+## Latest release (v0.2.32)
 
-- **Sub-agent cards & panel**: inline drawer plus a standalone filterable/searchable panel with native session jump; independent toggle, on by default.
-- **Main-chat bubbles & GenUI (experimental)**: opt in via "Main-chat assistant bubbles (beta)" for task/reply bubbles rendering `ui` / `app` blocks natively.
-- **Attachment chips & lightbox**: stacked multi-attachment chips, pinch-to-zoom/pan lightbox, and text file preview with one-tap copy.
-- **"Chat UI" pill & mobile hardening**: quick composer toggles, class-free client bundle gated for Hermes, and settled permission/abort/replay state.
+- **DSH 0.4 & backward compatibility**: `rewind()` uses `sessionData.create` + `agents.createFromData(..., { mode: 'create' })` with `agents.create` fallback for 0.2.x; sub-agent `prompt()` validates `receipt.messageId` and returns an explicit `disposition`.
+- **Plugin compatibility & lock interop**: parses DSH 0.3/0.4 `allow-version` rejections with bilingual guidance; `inspectSpec` surfaces `engines.dsh` / `@deepseek-ai/dsh*` peer requirements; `setEnabled` pre-checks against DSH 0.4 rules and `<profile>/compatibility.json` exemptions; `package.json.lock` aligns with `.takeover-<sha256>` and `.plugin-manager/run.json` guards.
+- **Diagnostics**: `paseo-dsh doctor` adds `0.4.x` to verified lines (`0.2.x, 0.3.x, and 0.4.x`) and continues warning on unverified lines.
 
 Full notes and history: [CHANGELOG.md](CHANGELOG.md).
 

@@ -139,12 +139,11 @@ paseo plugin add npm:paseo-dsh
 
 </details>
 
-## 最新更新（v0.2.31）
+## 最新更新（v0.2.32）
 
-- **子代理富卡片与详情面板**：原地展开思考/工具抽屉，或进独立面板筛选、搜索并跳原生会话续聊；独立于时间线优化开关，默认开启。
-- **主对话气泡与 GenUI（实验）**：显示设置开启「主对话助手气泡（测试）」后，右任务/左回复气泡内原生渲染 `ui` / `app` 块。
-- **附件徽章与全屏灯箱**：多附件叠放汇总徽章、图片捏合缩放与平移灯箱、文本文件在线预览与一键复制。
-- **「对话 UI」胶囊与移动端加固**：composer 一键开关时间线/气泡/子代理卡片；清除客户端 `class` 语法并通过 Hermes 门禁；权限卡与中断/回放状态不再悬空。
+- **DSH 0.4 兼容与向下兼容**：`rewind()` 优先走 `sessionData.create` + `agents.createFromData(..., { mode: 'create' })`，旧运行时（0.2.x）自动回退 `agents.create`；子代理 `prompt()` 校验 `receipt.messageId` 并返回明确 `disposition`。
+- **插件版本兼容与锁互操作**：解析 DSH 0.3/0.4 `allow-version` 拒绝输出并展示双语指引；`inspectSpec` 展示 `engines.dsh` / `@deepseek-ai/dsh*` peer 要求；`setEnabled` 按 DSH 0.4 与 `<profile>/compatibility.json` 精确豁免预检；`package.json.lock` 对齐 `.takeover-<sha256>` 协议与 `.plugin-manager/run.json` 活进程守卫。
+- **诊断工具**：`paseo-dsh doctor` 将 `0.4.x` 纳入已验证支持线（`0.2.x, 0.3.x, and 0.4.x`），对未验证版本线继续告警。
 
 完整说明与历史版本见 [CHANGELOG.md](CHANGELOG.md)。
 
