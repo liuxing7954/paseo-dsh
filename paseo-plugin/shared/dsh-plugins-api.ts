@@ -36,6 +36,8 @@ export const failureCodeSchema = z.enum([
   "job-missing",
   "spawn-failed",
   "command-failed",
+  "incompatible-version",
+  "operation-in-progress",
   "request-failed",
 ]);
 
@@ -105,12 +107,19 @@ export const inspectSpecInputSchema = z.object({
   spec: z.string().min(1),
 });
 
+const inspectRequirementsSchema = z.object({
+  enginesDsh: z.string().optional(),
+  dshPeers: z.record(z.string(), z.string()).optional(),
+});
+
 export const inspectSpecOutputSchema = z.object({
   ok: z.boolean(),
   name: z.string().optional(),
   version: z.string().optional(),
   description: z.string().optional(),
   client: z.boolean(),
+  /** 清单声明的 DSH 版本要求（仅展示；是否满足由 DSH 在安装/启用时判定）。 */
+  requirements: inspectRequirementsSchema.optional(),
   ...failureFields,
 });
 

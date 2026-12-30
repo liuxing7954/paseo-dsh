@@ -26,13 +26,23 @@ const DIM = "\u001b[2m";
 const RESET = "\u001b[0m";
 
 /**
- * DSH lines this plugin is exercised on. The 0.2 line and the 0.3 line differ
- * inside the bridge rather than at the RPC surface — cordis 4.2 moved `ctx.root`
- * onto `Context.root` and dropped `tools.definitions` — and the bridge handles
- * both, so a version mismatch here is not a warning. A line outside this list
- * is: the bridge reads runtime internals, and those are what changed.
+ * DSH lines this plugin is exercised on. The 0.2 and 0.3 lines differ inside
+ * the bridge rather than at the RPC surface — cordis 4.2 moved `ctx.root` onto
+ * `Context.root` and dropped `tools.definitions` — and the bridge handles both.
+ * The 0.4.0-rc.1 line keeps the same plugin manager and runtime surfaces the
+ * bridge uses; it is exercised alongside 0.3 before being listed here. A line
+ * outside this list still warns: the bridge reads runtime internals, and those
+ * are what change between lines.
  */
-const SUPPORTED_DSH_LINES = ["0.2", "0.3"];
+const SUPPORTED_DSH_LINES = ["0.2", "0.3", "0.4"];
+
+/** Format minor version lines as a natural English list (e.g. `0.2.x, 0.3.x, and 0.4.x`). */
+export function formatSupportedLines(lines) {
+  const items = lines.map((minor) => `${minor}.x`);
+  if (items.length <= 1) return items[0] ?? "";
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+}
 
 const results = [];
 function report(level, label, detail) {
@@ -118,7 +128,7 @@ export function runDoctor() {
       report(
         "warn",
         `dsh ${dshLine}`,
-        `plugin ${pluginVersion} is verified on dsh ${SUPPORTED_DSH_LINES.map((minor) => `${minor}.x`).join(" and ")}; the bridge reads runtime internals, so re-test before relying on this line`,
+        `plugin ${pluginVersion} is verified on dsh ${formatSupportedLines(SUPPORTED_DSH_LINES)}; the bridge reads runtime internals, so re-test before relying on this line`,
       );
     } else {
       report("ok", `dsh ${dshLine}`);

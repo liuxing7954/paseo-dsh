@@ -270,7 +270,9 @@
       "confirm": "确认安装",
       "unknown": "未知包",
       "trust": "这是第三方代码，会在每个新会话的 DSH 进程里运行。只安装你信任的包。",
-      "notBundle": "这个包没有声明 dsh.bundle，装进 profile 不会生效。"
+      "notBundle": "这个包没有声明 dsh.bundle，装进 profile 不会生效。",
+      "requirements": "声明的 DSH 版本要求：",
+      "requirementsNote": "DSH 会在安装时检查这些要求；不满足的版本会被拒绝，除非你明确允许那个精确版本。"
     },
     "job": {
       "installAction": "安装",
@@ -309,6 +311,8 @@
       "job-missing": "任务不存在或已过期。",
       "spawn-failed": "无法启动 dsh。",
       "command-failed": "dsh 命令执行失败。",
+      "incompatible-version": "插件版本不满足当前 DSH 的兼容性要求。请更新插件，或安装与当前 DSH 兼容的版本。如确需继续，请用 `dsh plugin allow-version` 或 DSH 插件管理器为这个精确的插件版本和当前 DSH 版本授予豁免，然后重试。允许不兼容的插件可能导致崩溃或数据丢失。",
+      "operation-in-progress": "这个 profile 仍有安装操作在运行。请等它结束，或停止记录中的进程后再试。",
       "request-failed": "请求失败。",
       "render": "这个页面渲染失败。重新打开试试；如果反复出现，请检查 daemon 日志。"
     }

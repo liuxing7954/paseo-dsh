@@ -65,6 +65,8 @@ const FAILURE_CODES = new Set<string>([
   "job-missing",
   "spawn-failed",
   "command-failed",
+  "incompatible-version",
+  "operation-in-progress",
   "request-failed",
 ]);
 
@@ -98,6 +100,8 @@ const FAILURE_KEYS: Record<FailureCode, string> = {
   "job-missing": "plugins.errors.job-missing",
   "spawn-failed": "plugins.errors.spawn-failed",
   "command-failed": "plugins.errors.command-failed",
+  "incompatible-version": "plugins.errors.incompatible-version",
+  "operation-in-progress": "plugins.errors.operation-in-progress",
   "request-failed": "plugins.errors.request-failed",
 };
 
@@ -108,6 +112,8 @@ function failureText(t: Translate, failure: UiFailure): string {
     && (failure.code === "command-failed"
       || failure.code === "check-failed"
       || failure.code === "invalid-platform"
+      || failure.code === "incompatible-version"
+      || failure.code === "operation-in-progress"
       || failure.code === "request-failed")
   ) {
     return `${base}\n${failure.detail}`;
@@ -839,6 +845,24 @@ function DshPluginsPageBody({ theme, host, layout, openDisplaySettings }: DshPlu
             {inspection.client
               ? <Text style={styles.muted}>{t("plugins.bundle.clientNote")}</Text>
               : null}
+            {inspection.requirements === undefined
+              ? null
+              : (
+                <View>
+                  <Text style={styles.muted}>
+                    {t("plugins.install.requirements")}
+                    {" "}
+                    {[
+                      ...(inspection.requirements.enginesDsh === undefined
+                        ? []
+                        : [`engines.dsh ${inspection.requirements.enginesDsh}`]),
+                      ...Object.entries(inspection.requirements.dshPeers ?? {})
+                        .map(([name, range]) => `${name} ${range}`),
+                    ].join(", ")}
+                  </Text>
+                  <Text style={styles.muted}>{t("plugins.install.requirementsNote")}</Text>
+                </View>
+              )}
             <Text style={styles.muted}>{t("plugins.install.trust")}</Text>
             <View style={styles.rowActions}>
               <ActionButton

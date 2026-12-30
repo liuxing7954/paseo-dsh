@@ -272,7 +272,9 @@
       "confirm": "Install",
       "unknown": "Unknown package",
       "trust": "This is third-party code. It runs inside every new DSH session. Install only packages you trust.",
-      "notBundle": "This package does not declare dsh.bundle, so it would not take effect in this profile."
+      "notBundle": "This package does not declare dsh.bundle, so it would not take effect in this profile.",
+      "requirements": "Declared DSH requirements:",
+      "requirementsNote": "DSH checks these when installing; versions that do not satisfy them are refused unless you explicitly allow that exact version."
     },
     "job": {
       "installAction": "Installation",
@@ -312,6 +314,8 @@
       "job-missing": "The task is no longer available.",
       "spawn-failed": "Could not start dsh.",
       "command-failed": "The dsh command failed.",
+      "incompatible-version": "A plugin version does not meet this DSH version's compatibility requirements. Update the plugin or install a version compatible with this DSH. To proceed anyway, grant an exact-version exemption for that plugin version and this DSH version with `dsh plugin allow-version` or the DSH plugin manager, then retry. Allowing an incompatible plugin can cause crashes or data loss.",
+      "operation-in-progress": "Another package operation is still running for this profile. Wait for it to finish, or stop the recorded process, then try again.",
       "request-failed": "The request failed.",
       "render": "This screen failed to render. Reopen it; if it happens again, check the daemon log."
     }
