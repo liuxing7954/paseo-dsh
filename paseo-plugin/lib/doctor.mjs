@@ -26,13 +26,15 @@ const DIM = "\u001b[2m";
 const RESET = "\u001b[0m";
 
 /**
- * DSH lines this plugin is exercised on. The 0.2 line and the 0.3 line differ
- * inside the bridge rather than at the RPC surface — cordis 4.2 moved `ctx.root`
- * onto `Context.root` and dropped `tools.definitions` — and the bridge handles
- * both, so a version mismatch here is not a warning. A line outside this list
- * is: the bridge reads runtime internals, and those are what changed.
+ * DSH lines this plugin is exercised on. The 0.2 and 0.3 lines differ inside
+ * the bridge rather than at the RPC surface — cordis 4.2 moved `ctx.root` onto
+ * `Context.root` and dropped `tools.definitions` — and the bridge handles both.
+ * The 0.4.0-rc.1 line keeps the same plugin manager and runtime surfaces the
+ * bridge uses; it is exercised alongside 0.3 before being listed here. A line
+ * outside this list still warns: the bridge reads runtime internals, and those
+ * are what change between lines.
  */
-const SUPPORTED_DSH_LINES = ["0.2", "0.3"];
+const SUPPORTED_DSH_LINES = ["0.2", "0.3", "0.4"];
 
 const results = [];
 function report(level, label, detail) {

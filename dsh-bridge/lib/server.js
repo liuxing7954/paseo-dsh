@@ -406,7 +406,10 @@ export class PaseoHarnessServer {
       }
       // Use DSH's continuation manager so a cold child retains its recorded
       // composition and policy. Never resume a child as an unrelated root.
-      return subagents.prompt({
+      // Both 0.3 and 0.4 resolve only after the child's inbox accepts the
+      // message, but their public receipt carries just the message id. Add the
+      // requested disposition for Paseo; a history seq does not exist yet.
+      const receipt = await subagents.prompt({
         requestId: brandString(randomUUID()),
         parentSessionId: child.header.parentSession,
         childSessionId: child.id,
@@ -414,6 +417,13 @@ export class PaseoHarnessServer {
         delivery: params.delivery === 'steer' ? 'steer' : 'queue',
         content: params.contentBlocks ?? [],
       }, new AbortController().signal);
+      if (typeof receipt?.messageId !== 'string' || receipt.messageId === '') {
+        throw new Error('DSH subagent prompt returned no accepted message id');
+      }
+      return {
+        disposition: params.delivery === 'steer' ? 'steered' : 'started',
+        messageId: receipt.messageId,
+      };
     }
     const rec = await this.getOrCreateSession(params.sessionId);
     this.assertLiveAgent(rec, params.sessionId);
@@ -647,13 +657,35 @@ export class PaseoHarnessServer {
       ...initial,
       ...(this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens }),
     };
-    const handle = await this.ctx.agents.create({
-      sessionId: brandString(newId),
-      meta,
-      agentOptions,
-      setup,
-      ...(seed.length === 0 ? {} : { seed, inheritedEventCount: seed.length }),
-    });
+    const agents = this.ctx.agents;
+    const sessionData = this.ctx.get('sessionData');
+    const createSessionData = typeof sessionData?.create === 'function' ? sessionData.create.bind(sessionData) : undefined;
+    const createFromData = typeof agents.createFromData === 'function' ? agents.createFromData.bind(agents) : undefined;
+    let handle;
+    if (createFromData !== undefined && createSessionData !== undefined) {
+      // DSH 0.4 only accepts history through writable SessionData handed to
+      // createFromData. DSH 0.3.0-rc.5 has the same pair, but its start path
+      // requires `mode: 'create'`; 0.4 ignores that value and rejects only
+      // 'restore', so this one call is safe for both. The agent loop appends
+      // and flushes the inherited seed marker itself. Ownership of `data`
+      // transfers on entry to createFromData: it closes the data on startup
+      // failure too, so the bridge must neither flush nor close it here.
+      const data = await createSessionData(
+        brandString(newId),
+        meta,
+        seed.length === 0 ? {} : { seed, inheritedEventCount: seed.length },
+      );
+      handle = await createFromData(data, { mode: 'create', agentOptions, setup });
+    } else {
+      // Older runtimes without the SessionData API take the seed directly.
+      handle = await agents.create({
+        sessionId: brandString(newId),
+        meta,
+        agentOptions,
+        setup,
+        ...(seed.length === 0 ? {} : { seed, inheritedEventCount: seed.length }),
+      });
+    }
     // The seed may contain an older recorded choice, which takes precedence
     // over agentOptions. Retain the live route through the native model API.
     handle.agent.model.select(initial);

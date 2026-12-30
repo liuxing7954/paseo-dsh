@@ -11,7 +11,7 @@
  * @module dsh-paseo/server/dsh-plugins
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   openSync,
@@ -110,6 +110,77 @@ export interface DshPluginsOptions {
   profile?: string;
   dir?: string;
   dshHome?: string;
+}
+
+/** 一条 DSH CLI 兼容性拒绝所带的结构化信息（来自其 allow-version 指引行）。 */
+export interface PluginCompatibilityRejection {
+  packages: Array<{
+    name: string;
+    version: string;
+    runtimeVersion: string;
+    requirements: Record<string, string>;
+  }>;
+  /** 中性技术信息（包名、版本、要求键值），不是 daemon 的英文说明句子。 */
+  detail: string;
+}
+
+/**
+ * 识别 DSH 插件命令因版本兼容策略而拒绝安装的稳定信号。
+ *
+ * 两版 DSH（0.3.0-rc.5 与 0.4.0-rc.1）在 `result.incompatible` 非空时，CLI 都会在
+ * stderr 打印一条 `dsh plugin --profile … allow-version <pkg>@<version> --dsh-version
+ * <runtime> --accept-risk` 指引。这里匹配的是这条可执行命令（而非整段英文告警），
+ * 普通 pnpm/registry/权限失败、超时以及“已安装插件不兼容”的 warning 都不会命中。
+ */
+export function parsePluginCompatibilityRejection(stderr: string): PluginCompatibilityRejection | undefined {
+  const text = stderr.replace(/\u001b\[[0-9;]*m/g, "").replace(/\r\n?/g, "\n");
+  const requirementByKey = new Map<string, Record<string, string>>();
+  const warningPattern = /(?:^|\n)(?:dsh: installation rejected: )?Plugin (\S+)@(\S+) is incompatible with dsh (\S+): requirements (\{[^\n]*\})\. Running it may cause crashes or data loss\./g;
+  for (const match of text.matchAll(warningPattern)) {
+    try {
+      const parsed: unknown = JSON.parse(match[4]);
+      if (!isRecord(parsed)) continue;
+      const requirements: Record<string, string> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === "string") requirements[key] = value;
+      }
+      requirementByKey.set(`${match[1]}@${match[2]}`, requirements);
+    } catch {
+      // 要求详情是附加信息；即使告警文本无法解析，下面的命令指引仍足以分类。
+    }
+  }
+
+  const packages: PluginCompatibilityRejection["packages"] = [];
+  const seen = new Set<string>();
+  const hintPattern = /^dsh: [^\n]*?\bdsh plugin --profile .+? allow-version (\S+) --dsh-version (\S+) --accept-risk\s*$/gm;
+  for (const match of text.matchAll(hintPattern)) {
+    const spec = match[1];
+    const runtimeVersion = match[2];
+    const separator = spec.lastIndexOf("@");
+    if (separator <= 0 || separator === spec.length - 1) continue;
+    const name = spec.slice(0, separator);
+    const version = spec.slice(separator + 1);
+    const key = `${name}@${version}\u0000${runtimeVersion}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    packages.push({
+      name,
+      version,
+      runtimeVersion,
+      requirements: requirementByKey.get(`${name}@${version}`) ?? {},
+    });
+  }
+  if (packages.length === 0) return undefined;
+
+  const detail = packages.map((entry) => {
+    const requirements = Object.entries(entry.requirements).map(([key, value]) => `${key}: ${value}`);
+    return [
+      `${entry.name}@${entry.version}`,
+      `DSH ${entry.runtimeVersion}`,
+      ...requirements,
+    ].join(" · ");
+  }).join("\n");
+  return { packages, detail };
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -218,6 +289,29 @@ function readInstalledPackage(dir: string, name: string): Record<string, unknown
 
 function packageDsh(pkg: Record<string, unknown>): Record<string, unknown> | undefined {
   return isRecord(pkg.dsh) ? pkg.dsh : undefined;
+}
+
+/**
+ * 读取 registry 清单里用户可理解的 DSH 版本要求。若声明了 `engines.dsh`，按 DSH
+ * 自身规则它单独决定（不再看 peerDependencies）；否则列出 `@deepseek-ai/dsh*` peers。
+ * 这里只展示声明，不替代 DSH 的 semver 判定（含 prerelease、workspace 协议）。
+ */
+function declaredDshRequirements(pkg: Record<string, unknown>): InspectSpecOutput["requirements"] | undefined {
+  const engines = isRecord(pkg.engines) ? stringValue(pkg.engines.dsh)?.trim() : undefined;
+  if (engines !== undefined && engines !== "") return { enginesDsh: engines };
+  const peers: Record<string, string> = {};
+  if (isRecord(pkg.peerDependencies)) {
+    for (const [name, range] of Object.entries(pkg.peerDependencies)) {
+      if (
+        (name === "@deepseek-ai/dsh" || name.startsWith("@deepseek-ai/dsh-"))
+        && typeof range === "string"
+        && range.trim() !== ""
+      ) {
+        peers[name] = range.trim();
+      }
+    }
+  }
+  return Object.keys(peers).length === 0 ? undefined : { dshPeers: peers };
 }
 
 function hasBundleManifest(pkg: Record<string, unknown>): boolean {
@@ -376,58 +470,167 @@ function lastLines(text: string, count: number): string {
   return lines.slice(-count).join("\n").trim();
 }
 
-function isProcessAlive(pid: number): boolean {
+/** 读取锁文件的原始记录；读不到（例如刚被释放）时不推断持有者。 */
+function readLockRecord(lockPath: string): string | undefined {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function readLockPid(lockPath: string): number | undefined {
-  try {
-    const pid = Number.parseInt(readFileSync(lockPath, "utf8").trim(), 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : undefined;
+    return readFileSync(lockPath, "utf8");
   } catch {
     return undefined;
   }
 }
 
-async function withPackageLock<T>(dir: string, action: () => Promise<T> | T): Promise<T> {
+/**
+ * 与 DSH `@deepseek-ai/dsh-atomic-write` 的 holderExited 完全一致：只有严格的
+ * `<pid>\n` 记录且进程探针返回 ESRCH 才算“确认已退出”。写到一半的记录、EPERM
+ * 或本进程自己的锁都不能被接管。
+ */
+function lockHolderExited(record: string): boolean {
+  if (!/^\d+\n$/.test(record)) return false;
+  const pid = Number(record.trim());
+  if (pid === 0 || pid > 0x7fffffff || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/**
+ * 按 DSH 0.4 的接管协议清掉已退出持有者的锁：竞争者先以旧记录派生的
+ * `.takeover-<sha256 前 16 位>` 文件独占 claim，再重读锁并二次探活，只有记录
+ * 与持有者都未变化才删除。这样不会误删其他竞争者刚拿到的新锁。
+ */
+function takeOverExitedLock(lockPath: string): boolean {
+  const record = readLockRecord(lockPath);
+  if (record === undefined || !lockHolderExited(record)) return false;
+  const claim = `${lockPath}.takeover-${createHash("sha256").update(record).digest("hex").slice(0, 16)}`;
+  let claimed = false;
+  try {
+    let fd: number;
+    try {
+      fd = openSync(claim, "wx", 0o600);
+      // 从创建成功起就由本进程负责清理；即使随后写入失败也不留下空声明阻塞后来者。
+      claimed = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "EPERM") return false;
+      throw error;
+    }
+    try {
+      writeFileSync(fd, `${process.pid}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    if (readLockRecord(lockPath) !== record || !lockHolderExited(record)) return false;
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {
+      // Windows 可能在别人短暂持有文件时拒绝删除；下一次尝试会重试。
+      return false;
+    }
+    return true;
+  } finally {
+    // 只清理自己创建的 claim；残留的 claim 也只对应旧记录，不妨碍后来者。
+    if (claimed) {
+      try {
+        rmSync(claim, { force: true });
+      } catch {
+        // 清理失败不影响锁本身；claim 文件名绑定的是旧记录。
+      }
+    }
+  }
+}
+
+/** 已启动但尚未收尾的 pnpm 运行记录；孤儿进程仍可能写 profile。 */
+interface RecordedRun {
+  pid: number;
+  grouped: boolean;
+}
+
+function runTreeAlive(tree: RecordedRun): boolean {
+  const target = process.platform !== "win32" && tree.grouped ? -tree.pid : tree.pid;
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (error) {
+    // 与 DSH 锁探活一致：只有 ESRCH 证明进程已不在；EPERM 等仍说明有活进程。
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/**
+ * 直接编辑 `dsh.profile.bundles` 前遵循 DSH 0.4 的 `.plugin-manager/run.json`
+ * 约定：先前安装进程若已退出但 pnpm 进程树仍在，DSH 会拒绝新操作；这里同样
+ * 拒绝而不是与仍在写 profile 的进程并发。已结束的运行记录会被清掉。
+ */
+function assertNoActivePackageRun(dir: string): void {
+  const path = join(dir, ".plugin-manager", "run.json");
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new ManagerError("operation-in-progress", "run.json");
+  }
+  let tree: RecordedRun | undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (
+      isRecord(value)
+      && typeof value.pid === "number"
+      && Number.isSafeInteger(value.pid)
+      && value.pid > 0
+      && typeof value.grouped === "boolean"
+    ) {
+      tree = { pid: value.pid, grouped: value.grouped };
+    }
+  } catch {
+    tree = undefined;
+  }
+  if (tree === undefined) {
+    throw new ManagerError("operation-in-progress", "run.json");
+  }
+  if (runTreeAlive(tree)) {
+    throw new ManagerError("operation-in-progress", `pid ${tree.pid}`);
+  }
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // 与 DSH 一样：记录已指向结束的进程，删不掉也不妨碍后续接管。
+  }
+}
+
+/** 与 DSH `dsh-atomic-write` 互操作的 `package.json.lock`；导出仅供离线互操作测试。 */
+export async function withPackageLock<T>(dir: string, action: () => Promise<T> | T): Promise<T> {
   const lockPath = join(dir, "package.json.lock");
   const deadline = Date.now() + LOCK_WAIT_MS;
-  let acquired = false;
-  while (!acquired) {
+  for (;;) {
     let fd: number | undefined;
     try {
       fd = openSync(lockPath, "wx", 0o600);
       writeFileSync(fd, `${process.pid}\n`);
-      acquired = true;
+      break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const holder = readLockPid(lockPath);
-      if (holder !== undefined && !isProcessAlive(holder)) {
-        rmSync(lockPath, { force: true });
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new ManagerError("lock-timeout", `package.json.lock (${Math.round(LOCK_WAIT_MS / 1000)}s)`);
-      }
-      await sleep(100);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw error;
+      if (takeOverExitedLock(lockPath)) continue;
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
+    if (Date.now() >= deadline) {
+      throw new ManagerError("lock-timeout", `package.json.lock (${Math.round(LOCK_WAIT_MS / 1000)}s)`);
+    }
+    await sleep(100);
   }
 
   try {
+    assertNoActivePackageRun(dir);
     return await action();
   } finally {
-    // Release only a lock this process still holds. DSH takes a dead holder's
-    // lock over, so an unconditional unlink could delete the lock its new
-    // owner had just created and let two writers into the manifest.
-    const holder = readLockPid(lockPath);
-    if (holder === undefined || holder === process.pid) rmSync(lockPath, { force: true });
+    // 只释放内容仍是本进程记录的锁。DSH 或别的竞争者可能已接管过旧锁；
+    // 无条件 unlink 会删掉新持有者的活锁。EFD 已关闭后才释放，因此写入完整。
+    if (readLockRecord(lockPath) === `${process.pid}\n`) rmSync(lockPath, { force: true });
   }
 }
 
@@ -592,12 +795,14 @@ export class DshPlugins {
       return { ok: false, client: false, errorCode: "not-a-bundle" };
     }
 
+    const requirements = declaredDshRequirements(manifest);
     return {
       ok: true,
       name: stringValue(manifest.name) ?? registryName(value),
       version: stringValue(manifest.version),
       description: stringValue(manifest.description) ?? "",
       client: hasClientUi(manifest),
+      ...(requirements === undefined ? {} : { requirements }),
     };
   }
 
@@ -752,7 +957,7 @@ export class DshPlugins {
           INSTALL_TIMEOUT_MS,
           job,
         );
-        if (result.code !== 0) throw new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+        if (result.code !== 0) throw this.#packageFailure(result);
         return;
       }
       case "remove": {
@@ -765,7 +970,7 @@ export class DshPlugins {
           throw new ManagerError("not-removable", name);
         }
         const result = await this.#runPlugin(["remove", name], INSTALL_TIMEOUT_MS, job);
-        if (result.code !== 0) throw new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+        if (result.code !== 0) throw this.#packageFailure(result);
         return;
       }
       case "update": {
@@ -790,7 +995,7 @@ export class DshPlugins {
           INSTALL_TIMEOUT_MS,
           job,
         );
-        if (result.code !== 0) throw new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+        if (result.code !== 0) throw this.#packageFailure(result);
         this.#updates.delete(name);
         return;
       }
@@ -854,6 +1059,19 @@ export class DshPlugins {
       errorCode: "command-failed",
       errorDetail: tail === "" ? reason : `${reason}\n${tail}`,
     };
+  }
+
+  /**
+   * 把 DSH 插件命令的非零退出映射为 RPC 错误：只有 DSH 自己给出兼容性拒绝
+   * 告警以及面向该次拒绝的 allow-version 命令指引时才归类 incompatible-version；
+   * 其余仍是 command-failed，保留原始尾部供排查。超时或被终止不归类。
+   */
+  #packageFailure(result: RunResult): ManagerError {
+    if (!result.timedOut) {
+      const rejection = parsePluginCompatibilityRejection(`${result.stderr}\n${result.stdout}`);
+      if (rejection !== undefined) return new ManagerError("incompatible-version", rejection.detail);
+    }
+    return new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
   }
 
   async #getDshVersion(): Promise<string | undefined> {
