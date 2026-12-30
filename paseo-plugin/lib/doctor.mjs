@@ -36,6 +36,14 @@ const RESET = "\u001b[0m";
  */
 const SUPPORTED_DSH_LINES = ["0.2", "0.3", "0.4"];
 
+/** Format minor version lines as a natural English list (e.g. `0.2.x, 0.3.x, and 0.4.x`). */
+export function formatSupportedLines(lines) {
+  const items = lines.map((minor) => `${minor}.x`);
+  if (items.length <= 1) return items[0] ?? "";
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+}
+
 const results = [];
 function report(level, label, detail) {
   results.push(level);
@@ -120,7 +128,7 @@ export function runDoctor() {
       report(
         "warn",
         `dsh ${dshLine}`,
-        `plugin ${pluginVersion} is verified on dsh ${SUPPORTED_DSH_LINES.map((minor) => `${minor}.x`).join(" and ")}; the bridge reads runtime internals, so re-test before relying on this line`,
+        `plugin ${pluginVersion} is verified on dsh ${formatSupportedLines(SUPPORTED_DSH_LINES)}; the bridge reads runtime internals, so re-test before relying on this line`,
       );
     } else {
       report("ok", `dsh ${dshLine}`);

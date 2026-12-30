@@ -38,10 +38,13 @@ import type {
 import { dshHomeDir, profileDir, profileName } from "./bootstrap";
 import { resolveDshCommand } from "./dsh-command.mjs";
 import { resolveDshBinary } from "./dsh-process";
+import { isCanonicalSemVer, satisfiesSemVerRange } from "./dsh-semver";
 
 const BASE_BUNDLE = "@deepseek-ai/dsh-base";
 const BRIDGE_BUNDLE = "dsh-paseo-bridge";
 const PROTECTED_BUNDLES = new Set([BASE_BUNDLE, BRIDGE_BUNDLE]);
+const PROFILE_COMPATIBILITY_FILENAME = "compatibility.json";
+const EXEMPTION_PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 const OUTPUT_LIMIT = 16 * 1024;
 const CAPTURE_LIMIT = 2 * 1024 * 1024;
@@ -356,6 +359,114 @@ function bundlePlatformSupport(
     return { supported: false, reason: platforms.join(", ") };
   }
   return { supported: true };
+}
+
+/**
+ * 读取 profile 目录下独立的 `compatibility.json` 精确版本豁免。
+ * 缺失、不可读、非法 JSON 或非对象时返回空字典；单条非法记录被跳过，其余合法记录保留。
+ */
+function readProfileVersionExemptions(dir: string): Record<string, string[]> {
+  const filename = join(dir, PROFILE_COMPATIBILITY_FILENAME);
+  let text: string;
+  try {
+    text = readFileSync(filename, "utf8");
+  } catch {
+    return Object.create(null) as Record<string, string[]>;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return Object.create(null) as Record<string, string[]>;
+  }
+  if (!isRecord(value)) {
+    return Object.create(null) as Record<string, string[]>;
+  }
+  const exemptions = Object.create(null) as Record<string, string[]>;
+  for (const [key, versions] of Object.entries(value)) {
+    const separator = key.lastIndexOf("@");
+    if (
+      separator <= 0
+      || !EXEMPTION_PACKAGE_NAME.test(key.slice(0, separator))
+      || !isCanonicalSemVer(key.slice(separator + 1))
+    ) {
+      continue;
+    }
+    if (!Array.isArray(versions) || !versions.every((v) => typeof v === "string" && isCanonicalSemVer(v))) {
+      continue;
+    }
+    exemptions[key] = versions;
+  }
+  return exemptions;
+}
+
+/**
+ * 按 DSH 0.4 `plugin-compatibility.ts` 规则计算未满足的版本要求。
+ * 若声明了 `engines.dsh` 则单独决定并忽略 `peerDependencies`；否则检查 `@deepseek-ai/dsh*` peers。
+ */
+function unmetDshRequirements(
+  pkg: Record<string, unknown>,
+  dshVersion: string,
+): Record<string, string> {
+  if (Object.hasOwn(pkg, "engines") && isRecord(pkg.engines) && Object.hasOwn(pkg.engines, "dsh")) {
+    const range = pkg.engines.dsh;
+    if (typeof range !== "string") {
+      return { "engines.dsh": range === undefined ? "undefined" : (JSON.stringify(range) ?? String(range)) };
+    }
+    if (range.trim() === "" || !satisfiesSemVerRange(dshVersion, range)) {
+      return { "engines.dsh": range };
+    }
+    return {};
+  }
+  if (!Object.hasOwn(pkg, "peerDependencies") || !isRecord(pkg.peerDependencies)) {
+    return {};
+  }
+  const unmet: Record<string, string> = {};
+  for (const [depName, range] of Object.entries(pkg.peerDependencies)) {
+    if (depName !== "@deepseek-ai/dsh" && !depName.startsWith("@deepseek-ai/dsh-")) continue;
+    if (typeof range !== "string") {
+      unmet[depName] = range === undefined ? "undefined" : (JSON.stringify(range) ?? String(range));
+      continue;
+    }
+    if (range === "workspace:^" || range === "workspace:~" || range === "workspace:*") continue;
+    if (range.trim() === "" || !satisfiesSemVerRange(dshVersion, range)) {
+      unmet[depName] = range;
+    }
+  }
+  return unmet;
+}
+
+/**
+ * 启用 bundle 前的兼容性预检；当运行时版本缺失或不是严格 SemVer 时跳过。
+ */
+function assertBundleCompatible(
+  dir: string,
+  bundleName: string,
+  pkg: Record<string, unknown>,
+  dshVersion: string | undefined,
+): void {
+  if (dshVersion === undefined || !isCanonicalSemVer(dshVersion)) return;
+  const unmet = unmetDshRequirements(pkg, dshVersion);
+  const unmetEntries = Object.entries(unmet);
+  if (unmetEntries.length === 0) return;
+
+  const rawName = Object.hasOwn(pkg, "name") ? pkg.name : undefined;
+  const pkgName = typeof rawName === "string" && rawName.trim() !== "" ? rawName : bundleName;
+  const rawVersion = Object.hasOwn(pkg, "version") ? pkg.version : undefined;
+  const pkgVersion = typeof rawVersion === "string" && rawVersion.trim() !== "" ? rawVersion : undefined;
+
+  if (pkgVersion !== undefined) {
+    const exemptions = readProfileVersionExemptions(dir);
+    const key = `${pkgName}@${pkgVersion}`;
+    if (Object.hasOwn(exemptions, key) && exemptions[key].includes(dshVersion)) {
+      return;
+    }
+  }
+
+  const identity = pkgVersion === undefined ? pkgName : `${pkgName}@${pkgVersion}`;
+  const requirements = unmetEntries.map(([key, value]) => `${key}: ${value}`);
+  const detail = [identity, `DSH ${dshVersion}`, ...requirements].join(" · ");
+  throw new ManagerError("incompatible-version", detail);
 }
 
 /** Best-effort row ids from a bundle's patch file; a parse failure yields []. */
@@ -730,6 +841,8 @@ export class DshPlugins {
       throw new ManagerError("protected", bundleName);
     }
 
+    const dshVersion = enabled ? await this.#getDshVersion() : undefined;
+
     return withPackageLock(this.dir, () => {
       const manifest = readProfileManifest(this.dir);
       const deps = dependencies(manifest);
@@ -744,6 +857,7 @@ export class DshPlugins {
         }
         const platform = bundlePlatformSupport(installed);
         if (!platform.supported) throw new ManagerError("invalid-platform", platform.reason);
+        assertBundleCompatible(this.dir, bundleName, installed, dshVersion);
         if (current.includes(bundleName)) {
           return { ok: true, changed: false, enabled: true };
         }
@@ -1082,7 +1196,7 @@ export class DshPlugins {
   async #readDshVersion(): Promise<string | undefined> {
     try {
       const result = await this.#runDsh(["--version"], 5_000);
-      const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(`${result.stdout}\n${result.output}`);
+      const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/.exec(`${result.stdout}\n${result.output}`);
       return match?.[1];
     } catch {
       return undefined;

@@ -65,6 +65,16 @@ test('doctor 对未经验证的 0.5 及以上版本仍然明确告警', (t) => {
   const output = doctorOutput(t, '0.5.0');
   assert.match(output, /\[warn\] dsh 0\.5\.0/);
   assert.doesNotMatch(output, /\[ok\s*\] dsh 0\.5\.0/);
-  // 告警说明当前验证范围包含 0.4.x，而不是旧的 0.2/0.3 两条线。
-  assert.match(output, /0\.2\.x and 0\.3\.x and 0\.4\.x/);
+  // 告警说明当前验证范围包含 0.4.x，而不是旧的 0.2/0.3 两条线，且使用自然英文列举。
+  assert.match(output, /0\.2\.x, 0\.3\.x, and 0\.4\.x/);
+  assert.doesNotMatch(output, /is verified on dsh [^;]*\band\b[^;]*\band\b/);
+});
+
+test('formatSupportedLines 按自然英文列举拼接版本线', async () => {
+  const { formatSupportedLines } = await import('../lib/doctor.mjs');
+  assert.equal(formatSupportedLines([]), '');
+  assert.equal(formatSupportedLines(['0.4']), '0.4.x');
+  assert.equal(formatSupportedLines(['0.3', '0.4']), '0.3.x and 0.4.x');
+  assert.equal(formatSupportedLines(['0.2', '0.3', '0.4']), '0.2.x, 0.3.x, and 0.4.x');
+  assert.equal(formatSupportedLines(['0.1', '0.2', '0.3', '0.4']), '0.1.x, 0.2.x, 0.3.x, and 0.4.x');
 });
